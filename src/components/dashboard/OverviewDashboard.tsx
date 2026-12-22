@@ -23,6 +23,7 @@ import {
   Calendar,
   Eye,
   X,
+  ScanFace,
 } from 'lucide-react';
 import { User, UserRole, DailyAttendancePair } from '../../types';
 import {
@@ -31,7 +32,6 @@ import {
   getAttendanceForUser,
   getAllAttendanceRecords,
   groupAttendanceByDateAndUser,
-  getAllSchedules,
   getAllDepartments,
   getLocalDateString,
 } from '../../services/storage';
@@ -68,11 +68,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     totalStaff: users.filter((u) => u.role === 'karyawan').length,
   };
 
-  const allSchedules = getAllSchedules();
   const allDepartments = getAllDepartments();
   const userDept = allDepartments.find((d) => d.id === currentUser.departmentId);
-  const userAssignedSessions = allSchedules.filter((s) => (currentUser.assignedSessionIds || []).includes(s.id));
-  const activeSessionsList = userAssignedSessions.length > 0 ? userAssignedSessions : allSchedules;
 
   const todayStr = getLocalDateString();
   const allAttendance = getAllAttendanceRecords();
@@ -436,54 +433,33 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       )}
 
       {currentUser.role === 'karyawan' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs space-y-3">
-            <div className="flex items-center justify-between text-slate-400">
-              <span className="text-xs font-bold uppercase tracking-wider">Jadwal Sesi Anda</span>
-              <Clock className="w-5 h-5 text-emerald-600" />
+        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 text-slate-400">
+              <FileText className="w-4 h-4 text-indigo-600" />
+              <span className="text-xs font-bold uppercase tracking-wider">Layanan Mandiri Staf</span>
             </div>
-            <div className="space-y-1.5 pt-1">
-              <div className="text-xs font-bold text-slate-700">Sesi yang Tersedia Untuk Anda:</div>
-              <div className="space-y-1.5">
-                {activeSessionsList.map((sch) => (
-                  <div
-                    key={sch.id}
-                    className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-between text-xs"
-                  >
-                    <span className="font-bold text-slate-900">{sch.sessionName || sch.name}</span>
-                    <span className="font-mono text-[11px] text-emerald-800 font-bold bg-white px-2 py-0.5 rounded-md border border-slate-200">
-                      Masuk: {sch.checkInStart}-{sch.checkInDeadline} &bull; Pulang: {sch.checkOutStart} WIB
-                    </span>
-                  </div>
-                ))}
-              </div>
-              <p className="text-[11px] text-slate-500 mt-1 italic">
-                * Pilih sesi yang sesuai saat presensi mandiri.
-              </p>
-            </div>
+            <p className="text-xs text-slate-500 mt-1.5 leading-relaxed max-w-xl">
+              Lakukan presensi wajah dan GPS langsung, atau ajukan izin perekaman wajah baru ke Admin melalui menu <strong>Perekaman Wajah</strong>.
+            </p>
           </div>
-
-          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
-            <div>
-              <div className="flex items-center justify-between text-slate-400">
-                <span className="text-xs font-bold uppercase tracking-wider">Pengajuan Izin & Tugas</span>
-                <FileText className="w-5 h-5 text-indigo-600" />
-              </div>
-              <div className="text-xl font-extrabold text-slate-900 mt-2">Layanan Mandiri Staf</div>
-              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Ajukan permohonan izin/cuti atau serahkan dokumentasi laporan tugas dinas langsung melalui menu terkait. Data akan otomatis terhubung ke Kepala Sekolah &amp; Admin.
-              </p>
-            </div>
-            <div className="pt-4 border-t border-slate-100 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => onNavigateTo('presensi')}
-                className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Camera className="w-4 h-4" />
-                <span>Buka Kamera &amp; Pilih Sesi Presensi</span>
-              </button>
-            </div>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigateTo('presensi')}
+              className="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Camera className="w-4 h-4" />
+              <span>Buka Kamera Presensi</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateTo('rekam_wajah')}
+              className="py-2.5 px-4 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <ScanFace className="w-4 h-4" />
+              <span>Perekaman Wajah</span>
+            </button>
           </div>
         </div>
       )}
@@ -530,10 +506,21 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               </button>
             )}
 
+            {currentUser.role === 'karyawan' && (
+              <button
+                type="button"
+                onClick={() => onNavigateTo('rekam_wajah')}
+                className="p-3.5 rounded-xl border border-purple-200 bg-purple-50 hover:bg-purple-100/80 text-left transition-colors cursor-pointer"
+              >
+                <div className="font-bold text-xs text-purple-900">Perekaman Wajah</div>
+                <div className="text-[11px] text-purple-700 mt-0.5">Minta izin &amp; rekam wajah ke Drive</div>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => onNavigateTo('riwayat')}
-              className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-left transition-colors"
+              className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-left transition-colors cursor-pointer"
             >
               <div className="font-bold text-xs text-slate-900">Riwayat Presensi</div>
               <div className="text-[11px] text-slate-500 mt-0.5">Histori kehadiran mandiri</div>

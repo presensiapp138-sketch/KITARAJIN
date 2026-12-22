@@ -1733,8 +1733,281 @@ export function getAllFaceRegistry(): FaceRegistryItem[] {
   );
 }
 
+export function getFaceRegistryRecordByUserId(userId: string): FaceRegistryItem | undefined {
+  return getAllFaceRegistry().find((f) => f.userId === userId);
+}
+
 export function getFaceRegistryByUserId(userId: string): FaceRegistryItem | undefined {
-  return getAllFaceRegistry().find((f) => f.userId === userId && f.isActive);
+  return getAllFaceRegistry().find(
+    (f) => f.userId === userId && f.isActive && Array.isArray(f.faceEmbedding) && f.faceEmbedding.length > 0
+  );
+}
+
+export function getPendingFaceRequests(): FaceRegistryItem[] {
+  return getAllFaceRegistry().filter((f) => f.requestStatus === 'menunggu');
+}
+
+export function requestFaceRegistration(
+  actor: User,
+  note?: string
+): { success: boolean; item?: FaceRegistryItem; message: string } {
+  const registry = getAllFaceRegistry();
+  const existingIndex = registry.findIndex((f) => f.userId === actor.id);
+  const existingItem = existingIndex !== -1 ? registry[existingIndex] : undefined;
+  const nowIso = new Date().toISOString();
+  const cleanNote = String(note || '').trim() || (existingItem?.isActive ? 'Permintaan pembaruan foto wajah' : 'Permintaan pendaftaran wajah baru');
+
+  const updatedItem: FaceRegistryItem = existingItem
+    ? {
+        ...existingItem,
+        userName: actor.name,
+        nip: actor.nip,
+        role: actor.role,
+        requestStatus: 'menunggu',
+        requestNote: cleanNote,
+        requestedAt: nowIso,
+        approvedBy: '',
+        approvedAt: '',
+        reviewNote: '',
+        updatedAt: nowIso,
+      }
+    : {
+        id: `face-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        userId: actor.id,
+        nip: actor.nip,
+        userName: actor.name,
+        role: actor.role,
+        faceEmbedding: [],
+        registeredPhotoRef: '',
+        registeredPhotoFileId: '',
+        registeredBy: '',
+        cameraUsed: 'user',
+        qualityScore: 0,
+        updatedAt: nowIso,
+        isActive: false,
+        requestStatus: 'menunggu',
+        requestNote: cleanNote,
+        requestedAt: nowIso,
+        approvedBy: '',
+        approvedAt: '',
+        reviewNote: '',
+        status: 'aktif',
+      };
+
+  if (existingIndex !== -1) {
+    registry[existingIndex] = updatedItem;
+  } else {
+    registry.push(updatedItem);
+  }
+
+  localStorage.setItem(STORAGE_KEYS.FACE_REGISTRY, JSON.stringify(registry));
+
+  if (existingItem) {
+    syncUpdateRow(
+      'FaceRegistry',
+      updatedItem.id,
+      {
+        userName: actor.name,
+        nip: actor.nip,
+        role: actor.role,
+        requestStatus: 'menunggu',
+        requestNote: cleanNote,
+        requestedAt: nowIso,
+        approvedBy: '',
+        approvedAt: '',
+        reviewNote: '',
+      },
+      existingItem.diubah_pada,
+      toActor(actor),
+      `Mengajukan izin rekam wajah: ${actor.name}`
+    ).catch(() => {});
+  } else {
+    syncCreateRow(
+      'FaceRegistry',
+      {
+        ...updatedItem,
+        registeredPhotoRef: undefined,
+      },
+      toActor(actor),
+      `Mengajukan izin rekam wajah baru: ${actor.name}`
+    ).catch(() => {});
+  }
+
+  logAuditAction(
+    actor,
+    'REQUEST_FACE_REGISTRATION',
+    'FaceRegistry',
+    updatedItem.id,
+    `${actor.name} mengajukan izin perekaman wajah: ${cleanNote}`
+  );
+  notifyLocalChange('face_registry');
+
+  return {
+    success: true,
+    item: updatedItem,
+    message: 'Permintaan izin rekam wajah berhasil dikirim ke Admin.',
+  };
+}
+
+export function reviewFaceRegistrationRequest(
+  reviewer: User,
+  registryId: string,
+  decision: 'disetujui' | 'ditolak',
+  reviewNote?: string
+): { success: boolean; item?: FaceRegistryItem; message: string } {
+  if (reviewer.role !== 'admin' && reviewer.role !== 'kepala_sekolah') {
+    return {
+      success: false,
+      message: 'Hanya Admin atau Kepala Sekolah yang dapat menyetujui izin rekam wajah.',
+    };
+  }
+
+  const registry = getAllFaceRegistry();
+  const idx = registry.findIndex((f) => f.id === registryId);
+  if (idx === -1) {
+    return { success: false, message: 'Data permintaan rekam wajah tidak ditemukan.' };
+  }
+
+  const existing = registry[idx];
+  const nowIso = new Date().toISOString();
+  const cleanReviewNote =
+    String(reviewNote || '').trim() ||
+    (decision === 'disetujui'
+      ? 'Disetujui. Silakan lakukan perekaman wajah di menu Presensi.'
+      : 'Permintaan belum disetujui. Silakan hubungi Admin.');
+
+  const updated: FaceRegistryItem = {
+    ...existing,
+    requestStatus: decision,
+    approvedBy: reviewer.name,
+    approvedAt: nowIso,
+    reviewNote: cleanReviewNote,
+    updatedAt: nowIso,
+  };
+
+  registry[idx] = updated;
+  localStorage.setItem(STORAGE_KEYS.FACE_REGISTRY, JSON.stringify(registry));
+
+  syncUpdateRow(
+    'FaceRegistry',
+    registryId,
+    {
+      requestStatus: decision,
+      approvedBy: reviewer.name,
+      approvedAt: nowIso,
+      reviewNote: cleanReviewNote,
+    },
+    existing.diubah_pada,
+    toActor(reviewer),
+    `${decision === 'disetujui' ? 'Menyetujui' : 'Menolak'} izin rekam wajah ${existing.userName}`
+  ).catch(() => {});
+
+  logAuditAction(
+    reviewer,
+    decision === 'disetujui' ? 'APPROVE_FACE_REQUEST' : 'REJECT_FACE_REQUEST',
+    'FaceRegistry',
+    registryId,
+    `${reviewer.name} ${decision === 'disetujui' ? 'menyetujui' : 'menolak'} izin rekam wajah ${existing.userName}.`
+  );
+  notifyLocalChange('face_registry');
+
+  return {
+    success: true,
+    item: updated,
+    message:
+      decision === 'disetujui'
+        ? `Izin rekam wajah ${existing.userName} disetujui.`
+        : `Izin rekam wajah ${existing.userName} ditolak.`,
+  };
+}
+
+export async function registerOwnFaceWithPermission(
+  actor: User,
+  data: {
+    faceEmbedding: number[];
+    registeredPhotoRef: string;
+    drivePhotoDataUrl?: string;
+    cameraUsed: 'user' | 'environment';
+    qualityScore: number;
+  }
+): Promise<{ success: boolean; item?: FaceRegistryItem; message: string }> {
+  const registry = getAllFaceRegistry();
+  const existingIndex = registry.findIndex((f) => f.userId === actor.id);
+  const existingItem = existingIndex !== -1 ? registry[existingIndex] : undefined;
+
+  if (!existingItem || existingItem.requestStatus !== 'disetujui') {
+    return {
+      success: false,
+      message: 'Izin perekaman wajah Anda belum disetujui Admin. Ajukan izin terlebih dahulu.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const registryItem: FaceRegistryItem = {
+    ...existingItem,
+    userId: actor.id,
+    nip: actor.nip,
+    userName: actor.name,
+    role: actor.role,
+    faceEmbedding: data.faceEmbedding,
+    registeredPhotoRef: data.registeredPhotoRef,
+    registeredBy: `${actor.name} (Izin: ${existingItem.approvedBy || 'Admin'})`,
+    cameraUsed: data.cameraUsed,
+    qualityScore: data.qualityScore,
+    updatedAt: nowIso,
+    isActive: true,
+    requestStatus: 'selesai',
+    reviewNote: 'Perekaman wajah selesai & tersimpan rapi di folder Database Wajah.',
+    status: 'aktif',
+  };
+
+  if (isAppsScriptConfigured()) {
+    const syncRes = await syncSaveFace(
+      registryItem,
+      data.drivePhotoDataUrl || data.registeredPhotoRef,
+      existingItem.diubah_pada,
+      toActor(actor),
+      {
+        selfRegistration: true,
+        previewPhotoRef: data.registeredPhotoRef,
+      }
+    );
+    if (!syncRes.ok) {
+      return {
+        success: false,
+        message: syncRes.error || 'Gagal menyimpan foto wajah ke Google Drive.',
+      };
+    }
+    const saved = syncRes.record || registryItem;
+    const latestRegistry = getAllFaceRegistry();
+    const lIdx = latestRegistry.findIndex((f) => f.userId === actor.id);
+    if (lIdx !== -1) latestRegistry[lIdx] = saved;
+    else latestRegistry.push(saved);
+    localStorage.setItem(STORAGE_KEYS.FACE_REGISTRY, JSON.stringify(latestRegistry));
+    notifyLocalChange('face_registry');
+    return {
+      success: true,
+      item: saved,
+      message: 'Tersimpan',
+    };
+  }
+
+  registry[existingIndex] = registryItem;
+  localStorage.setItem(STORAGE_KEYS.FACE_REGISTRY, JSON.stringify(registry));
+  logAuditAction(
+    actor,
+    'SELF_REGISTER_FACE',
+    'FaceRegistry',
+    registryItem.id,
+    `${actor.name} merekam wajah mandiri dengan izin ${existingItem.approvedBy || 'Admin'}.`
+  );
+  notifyLocalChange('face_registry');
+
+  return {
+    success: true,
+    item: registryItem,
+    message: 'Tersimpan',
+  };
 }
 
 export function registerOrUpdateFace(
@@ -1743,6 +2016,7 @@ export function registerOrUpdateFace(
     userId: string;
     faceEmbedding: number[];
     registeredPhotoRef: string;
+    drivePhotoDataUrl?: string;
     cameraUsed: 'user' | 'environment';
     qualityScore: number;
   }
@@ -1780,6 +2054,12 @@ export function registerOrUpdateFace(
     updatedAt: nowIso,
     diubah_pada: existingItem?.diubah_pada,
     isActive: true,
+    requestStatus: 'selesai',
+    requestNote: existingItem?.requestNote || '',
+    requestedAt: existingItem?.requestedAt || '',
+    approvedBy: existingItem?.approvedBy || actor.name,
+    approvedAt: existingItem?.approvedAt || nowIso,
+    reviewNote: 'Direkam langsung oleh Admin/Kepala Sekolah.',
     status: 'aktif',
   };
 
@@ -1790,7 +2070,13 @@ export function registerOrUpdateFace(
   }
 
   localStorage.setItem(STORAGE_KEYS.FACE_REGISTRY, JSON.stringify(registry));
-  syncSaveFace(registryItem, data.registeredPhotoRef, existingItem?.diubah_pada, toActor(actor)).catch(() => {});
+  syncSaveFace(
+    registryItem,
+    data.drivePhotoDataUrl || data.registeredPhotoRef,
+    existingItem?.diubah_pada,
+    toActor(actor),
+    { previewPhotoRef: data.registeredPhotoRef }
+  ).catch(() => {});
   logAuditAction(
     actor,
     'REGISTER_FACE',
@@ -1804,7 +2090,7 @@ export function registerOrUpdateFace(
     success: true,
     item: registryItem,
     message: isAppsScriptConfigured()
-      ? `Wajah ${targetUser.name} disimpan & foto diunggah ke Google Drive.`
+      ? `Wajah ${targetUser.name} disimpan & foto diunggah ke folder Database Wajah Drive.`
       : `Wajah ${targetUser.name} berhasil disimpan di cache lokal.`,
   };
 }

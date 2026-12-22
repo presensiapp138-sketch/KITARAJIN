@@ -919,14 +919,14 @@ export const UserManager: React.FC<UserManagerProps> = ({
               <div className="flex items-center gap-2">
                 <Clock className="w-5 h-5 text-emerald-600" />
                 <h2 className="text-base font-bold text-slate-900">
-                  Pengaturan Jam Mulai &amp; Pulang Sesi 1, Sesi 2, Sesi 3
+                  Pengaturan Jam Kerja Per Sesi
                 </h2>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-300">
                   Fleksibel Per Karyawan
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Kepala Sekolah dan Admin dapat mengatur jam presensi masuk dan jam pulang untuk Sesi 1, Sesi 2, dan Sesi 3. Pada menu presensi, karyawan bebas memilih sesi yang diatur untuknya.
+                Kepala Sekolah dan Admin bebas mengatur jam masuk, jam pulang, dan peserta untuk setiap sesi. Di menu presensi, staff cukup memilih sesi tanpa menampilkan keterangan jam.
               </p>
             </div>
 
@@ -1096,7 +1096,7 @@ export const UserManager: React.FC<UserManagerProps> = ({
                         {users
                           .filter((u) => {
                             const s = u.assignedSessionIds && u.assignedSessionIds.length > 0 ? u.assignedSessionIds : schedules.map((sc) => sc.id);
-                            return u.role === 'karyawan' && s.includes(sched.id);
+                            return s.includes(sched.id);
                           })
                           .map((u, uIdx) => (
                             <span
@@ -1104,14 +1104,21 @@ export const UserManager: React.FC<UserManagerProps> = ({
                               className="inline-flex items-center gap-1 text-[10px] bg-white border border-slate-200 px-2 py-0.5 rounded-md font-medium text-slate-800 shadow-2xs"
                             >
                               <span>{u.name}</span>
-                              <button
-                                type="button"
-                                onClick={() => handleToggleEmployeeInSession(u.id, sched.id, true)}
-                                className="text-slate-400 hover:text-rose-600 cursor-pointer ml-0.5"
-                                title={`Hapus ${u.name} dari sesi ini`}
-                              >
-                                <X className="w-2.5 h-2.5" />
-                              </button>
+                              {u.role !== 'karyawan' && (
+                                <span className="text-[8px] font-bold px-1 rounded bg-purple-100 text-purple-800">
+                                  {u.role === 'kepala_sekolah' ? 'KS' : 'Admin'}
+                                </span>
+                              )}
+                              {(currentUser.role === 'kepala_sekolah' || u.role === 'karyawan') && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleEmployeeInSession(u.id, sched.id, true)}
+                                  className="text-slate-400 hover:text-rose-600 cursor-pointer ml-0.5"
+                                  title={`Hapus ${u.name} dari sesi ini`}
+                                >
+                                  <X className="w-2.5 h-2.5" />
+                                </button>
+                              )}
                             </span>
                           ))}
                         {assignedCount === 0 && (

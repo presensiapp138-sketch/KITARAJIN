@@ -1051,7 +1051,8 @@ export async function syncSaveFace(
   item: FaceRegistryItem,
   photoBase64: string,
   expectedUpdatedAt?: string,
-  actor?: ActorPayload
+  actor?: ActorPayload,
+  options?: { selfRegistration?: boolean; previewPhotoRef?: string }
 ): Promise<{ ok: boolean; record?: FaceRegistryItem; error?: string }> {
   if (!isAppsScriptConfigured()) return { ok: true, record: item };
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -1070,6 +1071,7 @@ export async function syncSaveFace(
       photoBase64,
       expectedUpdatedAt,
       actor,
+      selfRegistration: Boolean(options?.selfRegistration),
     },
     35000
   );
@@ -1079,13 +1081,14 @@ export async function syncSaveFace(
     return { ok: false, error: res.error };
   }
 
+  const savedPreview = options?.previewPhotoRef || item.registeredPhotoRef || photoBase64 || '';
   const savedRecord: FaceRegistryItem = {
     ...(res.record || item),
-    registeredPhotoRef: photoBase64 || item.registeredPhotoRef || '',
+    registeredPhotoRef: savedPreview,
   };
 
-  if (savedRecord.registeredPhotoFileId && photoBase64) {
-    drivePhotoCache.set(savedRecord.registeredPhotoFileId, photoBase64);
+  if (savedRecord.registeredPhotoFileId && (photoBase64 || savedPreview)) {
+    drivePhotoCache.set(savedRecord.registeredPhotoFileId, photoBase64 || savedPreview);
   }
   updateLocalItemFromServer('FaceRegistry', savedRecord);
   if (res.version) localStorage.setItem(LAST_VERSION_KEY, String(res.version));

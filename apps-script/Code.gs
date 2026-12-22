@@ -40,7 +40,8 @@ var SCHEMAS = {
   FaceRegistry: [
     'id', 'userId', 'nip', 'userName', 'role', 'faceEmbedding',
     'registeredPhotoFileId', 'registeredBy', 'cameraUsed', 'qualityScore',
-    'updatedAt', 'isActive', 'diubah_pada', 'status'
+    'updatedAt', 'isActive', 'requestStatus', 'requestNote', 'requestedAt',
+    'approvedBy', 'approvedAt', 'reviewNote', 'diubah_pada', 'status'
   ],
   Attendance: [
     'id', 'userId', 'nip', 'userName', 'role', 'date', 'type', 'timestamp',
@@ -102,7 +103,9 @@ var TEXT_COLUMNS = {
   updatedAt: true,
   diubah_pada: true,
   registeredPhotoFileId: true,
-  savedPassword: true
+  savedPassword: true,
+  requestedAt: true,
+  approvedAt: true
 };
 
 var JSON_COLUMNS = {
@@ -2109,6 +2112,15 @@ function lookupUserIdentityForFace_(ss, userId, fallbackName, fallbackNip) {
   return { name: outName, nip: outNip };
 }
 
+function getOrCreateSubfolder_(parentFolderId, subfolderName) {
+  var parent = DriveApp.getFolderById(parentFolderId);
+  var iter = parent.getFoldersByName(subfolderName);
+  if (iter.hasNext()) {
+    return iter.next();
+  }
+  return parent.createFolder(subfolderName);
+}
+
 function handleSaveFace_(ss, props, payload) {
   if (!props.DRIVE_FOLDER_ID) {
     return {
@@ -2132,9 +2144,15 @@ function handleSaveFace_(ss, props, payload) {
   var lastRow = sheet.getLastRow();
   var colUserId = headers.indexOf('userId');
   var colPhotoFileId = headers.indexOf('registeredPhotoFileId');
+  var colReqStatus = headers.indexOf('requestStatus');
+  var colApprovedBy = headers.indexOf('approvedBy');
+  var colApprovedAt = headers.indexOf('approvedAt');
   var existingRowIdx = -1;
   var existingId = item.id || ('face-' + Date.now() + '-' + Math.floor(Math.random() * 1000));
   var previousFileId = String(item.registeredPhotoFileId || '').trim();
+  var existingReqStatus = '';
+  var existingApprovedBy = '';
+  var existingApprovedAt = '';
 
   if (lastRow >= 2 && colUserId !== -1) {
     var rows = sheet.getRange(2, 1, lastRow - 1, headers.length).getValues();
@@ -2148,13 +2166,44 @@ function handleSaveFace_(ss, props, payload) {
         if (colPhotoFileId !== -1 && rows[i][colPhotoFileId]) {
           previousFileId = String(rows[i][colPhotoFileId]).trim();
         }
+        if (colReqStatus !== -1 && rows[i][colReqStatus]) {
+          existingReqStatus = String(rows[i][colReqStatus]).trim();
+        }
+        if (colApprovedBy !== -1 && rows[i][colApprovedBy]) {
+          existingApprovedBy = String(rows[i][colApprovedBy]).trim();
+        }
+        if (colApprovedAt !== -1 && rows[i][colApprovedAt]) {
+          existingApprovedAt = String(rows[i][colApprovedAt]).trim();
+        }
         break;
       }
     }
   }
 
+  // Verifikasi izin perekaman mandiri di server: wajib disetujui Admin sebelum bisa menyimpan wajah sendiri
+  var isSelfReg = Boolean(payload.selfRegistration);
+  var actorRole = payload.actor && payload.actor.role ? String(payload.actor.role) : '';
+  if (isSelfReg && existingReqStatus !== 'disetujui') {
+    return {
+      ok: false,
+      code: 403,
+      error: 'Izin perekaman wajah Anda belum disetujui Admin. Ajukan izin terlebih dahulu.'
+    };
+  }
+  if (!isSelfReg && actorRole && actorRole !== 'admin' && actorRole !== 'kepala_sekolah') {
+    return {
+      ok: false,
+      code: 403,
+      error: 'Hanya Admin atau Kepala Sekolah yang dapat merekam wajah pengguna lain.'
+    };
+  }
+
   var photoBase64 = String(payload.photoBase64 || '');
   var fileId = previousFileId;
+  var safeName = resolvedName.replace(new RegExp('[^a-zA-Z0-9]+', 'g'), '_').replace(new RegExp('^_+|_+$', 'g'), '').slice(0, 48) || 'Pegawai';
+  var safeNip = resolvedNip.replace(new RegExp('[^a-zA-Z0-9-]+', 'g'), '_').replace(new RegExp('^_+|_+$', 'g'), '');
+  var cleanTargetName = 'WAJAH_' + safeName + (safeNip ? '_NIP_' + safeNip : '') + '.jpg';
+  var facesFolder = getOrCreateSubfolder_(props.DRIVE_FOLDER_ID, 'Database Wajah');
 
   if (photoBase64 && photoBase64.indexOf('data:image/') === 0) {
     var mime = 'image/jpeg';
@@ -2165,12 +2214,8 @@ function handleSaveFace_(ss, props, payload) {
       rawBase64 = match[2];
     }
     var bytes = Utilities.base64Decode(rawBase64);
-    var safeName = resolvedName.replace(new RegExp('[^a-zA-Z0-9]+', 'g'), '_').replace(new RegExp('^_+|_+$', 'g'), '').slice(0, 48) || 'Pegawai';
-    var safeNip = resolvedNip.replace(new RegExp('[^a-zA-Z0-9-]+', 'g'), '_').replace(new RegExp('^_+|_+$', 'g'), '');
-    var fileName = 'WAJAH_' + safeName + (safeNip ? '_NIP_' + safeNip : '') + '.jpg';
-    var blob = Utilities.newBlob(bytes, mime, fileName);
-    var folder = DriveApp.getFolderById(props.DRIVE_FOLDER_ID);
-    var driveFile = folder.createFile(blob);
+    var blob = Utilities.newBlob(bytes, mime, cleanTargetName);
+    var driveFile = facesFolder.createFile(blob);
     fileId = driveFile.getId();
 
     // Rapikan Drive: pindahkan foto wajah lama milik user yang sama ke Trash agar 1 orang = 1 foto wajah terbaru & rapi
@@ -2183,20 +2228,21 @@ function handleSaveFace_(ss, props, payload) {
       } catch (trashErr) {}
     }
   } else if (previousFileId) {
-    // Pastikan nama file yang sudah ada tetap rapi sesuai Nama & NIP
+    // Pastikan nama file yang sudah ada rapi sesuai Nama & NIP dan berada di subfolder Database Wajah
     try {
       var existingDriveFile = DriveApp.getFileById(previousFileId);
       if (existingDriveFile && !existingDriveFile.isTrashed()) {
-        var sName2 = resolvedName.replace(new RegExp('[^a-zA-Z0-9]+', 'g'), '_').replace(new RegExp('^_+|_+$', 'g'), '').slice(0, 48) || 'Pegawai';
-        var sNip2 = resolvedNip.replace(new RegExp('[^a-zA-Z0-9-]+', 'g'), '_').replace(new RegExp('^_+|_+$', 'g'), '');
-        var cleanTargetName = 'WAJAH_' + sName2 + (sNip2 ? '_NIP_' + sNip2 : '') + '.jpg';
         if (existingDriveFile.getName() !== cleanTargetName) {
           existingDriveFile.setName(cleanTargetName);
         }
+        try {
+          existingDriveFile.moveTo(facesFolder);
+        } catch (moveErr) {}
       }
     } catch (renamePhotoErr) {}
   }
 
+  var nextReqStatus = (existingReqStatus === 'disetujui' || existingReqStatus === 'menunggu') ? 'selesai' : (item.requestStatus || existingReqStatus || 'selesai');
   var recordPayload = {
     id: existingId,
     userId: item.userId,
@@ -2209,7 +2255,13 @@ function handleSaveFace_(ss, props, payload) {
     cameraUsed: item.cameraUsed || 'user',
     qualityScore: Number(item.qualityScore || 90),
     updatedAt: new Date().toISOString(),
-    isActive: item.isActive !== false
+    isActive: item.isActive !== false,
+    requestStatus: nextReqStatus,
+    requestNote: item.requestNote || '',
+    requestedAt: item.requestedAt || '',
+    approvedBy: existingApprovedBy || item.approvedBy || '',
+    approvedAt: existingApprovedAt || item.approvedAt || '',
+    reviewNote: nextReqStatus === 'selesai' ? 'Perekaman wajah selesai & tersimpan di folder Database Wajah.' : (item.reviewNote || '')
   };
 
   if (existingRowIdx !== -1) {
@@ -2219,14 +2271,14 @@ function handleSaveFace_(ss, props, payload) {
       updates: recordPayload,
       expectedUpdatedAt: payload.expectedUpdatedAt,
       actor: payload.actor,
-      logDetails: 'Memperbarui foto wajah Drive (' + resolvedName + ', ID: ' + fileId + ')'
+      logDetails: (isSelfReg ? 'Rekam wajah mandiri disetujui: ' : 'Memperbarui foto wajah Drive: ') + resolvedName + ' (' + cleanTargetName + ')'
     });
   } else {
     return handleCreateRow_(ss, {
       table: 'FaceRegistry',
       record: recordPayload,
       actor: payload.actor,
-      logDetails: 'Menyimpan foto wajah baru di Drive (' + resolvedName + ', ID: ' + fileId + ')'
+      logDetails: 'Menyimpan foto wajah baru di Drive (' + cleanTargetName + ')'
     });
   }
 }

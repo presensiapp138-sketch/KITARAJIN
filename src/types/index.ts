@@ -78,7 +78,9 @@ export interface LocationConfig {
   status?: 'aktif' | 'dihapus';
 }
 
-// 5. FaceRegistry Table Schema (Database Wajah + ID File Drive)
+export type FaceRequestStatus = 'tidak_ada' | 'menunggu' | 'disetujui' | 'ditolak' | 'selesai';
+
+// 5. FaceRegistry Table Schema (Database Wajah + ID File Drive + Izin Rekam Wajah Mandiri)
 export interface FaceRegistryItem {
   id: string;
   userId: string;
@@ -93,6 +95,12 @@ export interface FaceRegistryItem {
   qualityScore: number;
   updatedAt: string;
   isActive: boolean;
+  requestStatus?: FaceRequestStatus;
+  requestNote?: string;
+  requestedAt?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  reviewNote?: string;
   diubah_pada?: string;
   status?: 'aktif' | 'dihapus';
 }

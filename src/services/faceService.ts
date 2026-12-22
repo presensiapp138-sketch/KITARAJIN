@@ -4,212 +4,441 @@
  */
 
 /**
- * Layanan Biometrik & Pemrosesan Citra Wajah KITARAJIN
- * Menggunakan Canvas 2D Pixel Processing untuk ekstraksi vektor fitur geometri & histogram wajah riil di browser.
+ * Layanan Biometrik & Pengenalan Wajah 128-D KITARAJIN
+ * Menggunakan @vladmandic/face-api (TinyFaceDetector + FaceLandmark68Tiny + FaceRecognitionNet)
+ * yang dimuat lokal dari /models agar akurat, cepat, dan konsisten antara Database Wajah & Presensi.
  */
+
+import * as faceapi from '@vladmandic/face-api';
+
+export type FaceModelStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+export type LiveFaceStatus =
+  | 'loading_model'
+  | 'model_error'
+  | 'no_face'
+  | 'multiple_faces'
+  | 'too_dark'
+  | 'too_bright'
+  | 'not_registered'
+  | 'legacy_photo_loading'
+  | 'legacy_unreadable'
+  | 'match'
+  | 'mismatch'
+  | 'detected';
 
 export interface FaceAnalysisResult {
   hasFace: boolean;
-  qualityScore: number; // 0 - 100 (kecerahan & ketajaman)
-  embedding: number[]; // Vektor numerik 32-dimensi
-  photoDataUrl: string;
+  multipleFaces?: boolean;
+  qualityScore: number; // 0 - 100
+  embedding: number[]; // Vektor biometrik 128-dimensi
+  photoDataUrl: string; // Thumbnail tajam untuk preview & localStorage (maks 360px)
+  drivePhotoDataUrl?: string; // Foto berkualitas tinggi untuk Google Drive (maks 720px, JPEG 0.88)
   feedbackMessage?: string;
 }
 
 export interface LiveFaceDetectionResult {
+  status: LiveFaceStatus;
   faceDetected: boolean;
+  multipleFaces: boolean;
   isCentered: boolean;
   qualityScore: number;
   lightingStatus: 'ok' | 'too_dark' | 'too_bright';
   sharpnessOk: boolean;
   similarityScore?: number;
+  distance?: number;
   isMatch?: boolean;
+  matchedOtherUser?: boolean;
+  matchedOtherUserName?: string;
   box?: { x: number; y: number; width: number; height: number };
   statusText: string;
   hintText: string;
 }
 
-let liveCanvas: HTMLCanvasElement | null = null;
-let nativeFaceDetector: any = null;
-let nativeDetectorChecked = false;
+export interface OtherFaceCandidate {
+  userId: string;
+  userName?: string;
+  embedding: number[];
+}
 
-function getNativeFaceDetector(): any {
-  if (nativeDetectorChecked) return nativeFaceDetector;
-  nativeDetectorChecked = true;
-  try {
-    const DetectorCtor = typeof window !== 'undefined' ? (window as any).FaceDetector : null;
-    if (DetectorCtor) {
-      nativeFaceDetector = new DetectorCtor({ fastMode: true, maxDetectedFaces: 1 });
-    }
-  } catch {
-    nativeFaceDetector = null;
-  }
-  return nativeFaceDetector;
+export const BIOMETRIC_DESCRIPTOR_LENGTH = 128;
+const MODEL_BASE_URL = '/models';
+const DETECTOR_OPTIONS = () =>
+  new faceapi.TinyFaceDetectorOptions({
+    inputSize: 320,
+    scoreThreshold: 0.45,
+  });
+
+let modelStatus: FaceModelStatus = 'idle';
+let modelLoadPromise: Promise<boolean> | null = null;
+let liveCanvas: HTMLCanvasElement | null = null;
+const photoDescriptorCache = new Map<string, number[]>();
+
+export function getFaceModelStatus(): FaceModelStatus {
+  return modelStatus;
+}
+
+export function areFaceModelsLoaded(): boolean {
+  return modelStatus === 'ready';
 }
 
 /**
- * Ekstrak fitur biometrik & kualitas dari data piksel ImageData (dipakai untuk analisis live maupun capture penuh)
+ * Memastikan model deteksi, landmark, dan pengenalan wajah 128-D sudah termuat dari /models.
  */
-function extractFeaturesFromImageData(imgData: ImageData): {
+export async function ensureFaceModelsLoaded(forceRetry = false): Promise<boolean> {
+  if (modelStatus === 'ready' && !forceRetry) {
+    return true;
+  }
+  if (modelLoadPromise && !forceRetry) {
+    return modelLoadPromise;
+  }
+
+  modelStatus = 'loading';
+  modelLoadPromise = (async () => {
+    try {
+      await Promise.all([
+        faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_BASE_URL),
+        faceapi.nets.faceLandmark68TinyNet.loadFromUri(MODEL_BASE_URL),
+        faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_BASE_URL),
+      ]);
+      modelStatus = 'ready';
+      return true;
+    } catch (err) {
+      console.error('[FaceService] Gagal memuat model biometrik wajah:', err);
+      modelStatus = 'error';
+      modelLoadPromise = null;
+      return false;
+    }
+  })();
+
+  return modelLoadPromise;
+}
+
+/**
+ * Cek apakah sebuah vektor adalah descriptor biometrik 128-D valid (bukan data lama 32-D).
+ */
+export function isBiometricEmbedding(embedding?: number[] | null): embedding is number[] {
+  return (
+    Array.isArray(embedding) &&
+    embedding.length === BIOMETRIC_DESCRIPTOR_LENGTH &&
+    embedding.every((v) => typeof v === 'number' && Number.isFinite(v))
+  );
+}
+
+/**
+ * Bulatkan descriptor 128-D ke 4 desimal agar ringkas (~1.1 KB JSON) di Google Sheets & localStorage.
+ */
+function serializeDescriptor(descriptor: Float32Array | number[]): number[] {
+  const out: number[] = new Array(descriptor.length);
+  for (let i = 0; i < descriptor.length; i++) {
+    out[i] = Number(descriptor[i].toFixed(4));
+  }
+  return out;
+}
+
+/**
+ * Jarak Euclidean antara dua vektor wajah 128-D.
+ */
+export function calculateEuclideanDistance(embeddingA: number[], embeddingB: number[]): number {
+  if (!isBiometricEmbedding(embeddingA) || !isBiometricEmbedding(embeddingB)) {
+    return Infinity;
+  }
+  let sumSq = 0;
+  for (let i = 0; i < BIOMETRIC_DESCRIPTOR_LENGTH; i++) {
+    const diff = embeddingA[i] - embeddingB[i];
+    sumSq += diff * diff;
+  }
+  return Math.sqrt(sumSq);
+}
+
+/**
+ * Menghitung tingkat kecocokan biometrik (0.0 s/d 1.0) antara 2 descriptor 128-D.
+ * Kalibrasi ketat untuk ResNet-34 FaceRecognitionNet:
+ *  - Jarak 0.00 - 0.45 (orang sama)      -> 78% - 100%
+ *  - Jarak 0.45 - 0.55 (zona batas)      -> 55% - 78% (75% ≈ jarak 0.463)
+ *  - Jarak >= 0.55     (orang berbeda)   -> 0% - 55% (ditolak tegas)
+ */
+export function calculateFaceSimilarity(embeddingA: number[], embeddingB: number[]): number {
+  if (!isBiometricEmbedding(embeddingA) || !isBiometricEmbedding(embeddingB)) {
+    return 0;
+  }
+  const distance = calculateEuclideanDistance(embeddingA, embeddingB);
+  if (!Number.isFinite(distance)) return 0;
+
+  let score: number;
+  if (distance <= 0.45) {
+    score = 1 - (distance / 0.45) * 0.22;
+  } else if (distance <= 0.55) {
+    score = 0.78 - ((distance - 0.45) / 0.1) * 0.23;
+  } else {
+    score = Math.max(0, 0.55 - ((distance - 0.55) / 0.3) * 0.55);
+  }
+  return Number(Math.max(0, Math.min(1, score)).toFixed(3));
+}
+
+/**
+ * Ukur kualitas pencahayaan & ketajaman dari area canvas.
+ */
+function measureCanvasQuality(canvas: HTMLCanvasElement): {
   avgLuminance: number;
   avgLaplacian: number;
-  centerContrast: number;
-  centerVariance: number;
-  centerSkinRatio: number;
-  embedding: number[];
-  qualityScore: number;
-  hasFace: boolean;
+  lightingStatus: 'ok' | 'too_dark' | 'too_bright';
+  sharpnessOk: boolean;
 } {
-  const { width, height, data } = imgData;
-  const pixelCount = Math.max(1, width * height);
+  const sampleW = 120;
+  const sampleH = 90;
+  const sampleCanvas = document.createElement('canvas');
+  sampleCanvas.width = sampleW;
+  sampleCanvas.height = sampleH;
+  const ctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    return { avgLuminance: 120, avgLaplacian: 10, lightingStatus: 'ok', sharpnessOk: true };
+  }
+  ctx.drawImage(canvas, 0, 0, sampleW, sampleH);
+  const { data } = ctx.getImageData(0, 0, sampleW, sampleH);
 
-  let totalLuminance = 0;
-  let laplacianSum = 0;
+  let totalLum = 0;
+  let lapSum = 0;
+  const count = sampleW * sampleH;
 
-  const gridSize = 4;
-  const blockW = Math.max(1, Math.floor(width / gridSize));
-  const blockH = Math.max(1, Math.floor(height / gridSize));
-  const gridLuminance = new Array(gridSize * gridSize).fill(0);
-  const gridCounts = new Array(gridSize * gridSize).fill(0);
-
-  let horizontalGradient = 0;
-  let verticalGradient = 0;
-
-  let centerPixels = 0;
-  let centerLumSum = 0;
-  let centerLumSqSum = 0;
-  let centerSkinPixels = 0;
-
-  const cMinX = Math.floor(width * 0.25);
-  const cMaxX = Math.floor(width * 0.75);
-  const cMinY = Math.floor(height * 0.16);
-  const cMaxY = Math.floor(height * 0.84);
-
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const idx = (y * width + x) * 4;
-      const r = data[idx];
-      const g = data[idx + 1];
-      const b = data[idx + 2];
-
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      totalLuminance += lum;
-
-      const gx = Math.min(gridSize - 1, Math.floor(x / blockW));
-      const gy = Math.min(gridSize - 1, Math.floor(y / blockH));
-      const gIdx = gy * gridSize + gx;
-      gridLuminance[gIdx] += lum;
-      gridCounts[gIdx]++;
-
-      if (x >= cMinX && x <= cMaxX && y >= cMinY && y <= cMaxY) {
-        centerPixels++;
-        centerLumSum += lum;
-        centerLumSqSum += lum * lum;
-        // Deteksi rona kulit manusia (toleran untuk berbagai warna kulit & pencahayaan ruangan)
-        const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
-        const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-        if ((r > 60 && g > 40 && b > 20 && r >= b && cr >= 131 && cr <= 178 && cb >= 75 && cb <= 130) || (lum > 45 && lum < 235 && Math.abs(r - g) < 55)) {
-          if (cr >= 131 && cr <= 180 && cb >= 74 && cb <= 132) {
-            centerSkinPixels++;
-          }
-        }
-      }
-
-      if (x > 0 && x < width - 1 && y > 0 && y < height - 1) {
-        const leftLum = 0.299 * data[idx - 4] + 0.587 * data[idx - 3] + 0.114 * data[idx - 2];
-        const rightLum = 0.299 * data[idx + 4] + 0.587 * data[idx + 5] + 0.114 * data[idx + 6];
-        const topLum = 0.299 * data[idx - width * 4] + 0.587 * data[idx - width * 4 + 1] + 0.114 * data[idx - width * 4 + 2];
-        const bottomLum = 0.299 * data[idx + width * 4] + 0.587 * data[idx + width * 4 + 1] + 0.114 * data[idx + width * 4 + 2];
-
-        const edgeH = Math.abs(rightLum - leftLum);
-        const edgeV = Math.abs(bottomLum - topLum);
-        laplacianSum += edgeH + edgeV;
-        horizontalGradient += edgeH;
-        verticalGradient += edgeV;
+  for (let y = 0; y < sampleH; y++) {
+    for (let x = 0; x < sampleW; x++) {
+      const idx = (y * sampleW + x) * 4;
+      const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+      totalLum += lum;
+      if (x > 0 && x < sampleW - 1 && y > 0 && y < sampleH - 1) {
+        const lLum = 0.299 * data[idx - 4] + 0.587 * data[idx - 3] + 0.114 * data[idx - 2];
+        const rLum = 0.299 * data[idx + 4] + 0.587 * data[idx + 5] + 0.114 * data[idx + 6];
+        const tLum =
+          0.299 * data[idx - sampleW * 4] +
+          0.587 * data[idx - sampleW * 4 + 1] +
+          0.114 * data[idx - sampleW * 4 + 2];
+        const bLum =
+          0.299 * data[idx + sampleW * 4] +
+          0.587 * data[idx + sampleW * 4 + 1] +
+          0.114 * data[idx + sampleW * 4 + 2];
+        lapSum += Math.abs(rLum - lLum) + Math.abs(bLum - tLum);
       }
     }
   }
 
-  const avgLuminance = totalLuminance / pixelCount;
-  const avgLaplacian = laplacianSum / pixelCount;
-
-  const normalizedGrid = gridLuminance.map((val, i) => {
-    const count = gridCounts[i] || 1;
-    return Number((val / count / 255).toFixed(4));
-  });
-
-  const centerLuminance = (normalizedGrid[5] + normalizedGrid[6] + normalizedGrid[9] + normalizedGrid[10]) / 4;
-  const outerLuminance = (normalizedGrid[0] + normalizedGrid[3] + normalizedGrid[12] + normalizedGrid[15]) / 4;
-  const centerContrast = centerLuminance - outerLuminance;
-
-  const centerMean = centerPixels > 0 ? centerLumSum / centerPixels : avgLuminance;
-  const centerVariance =
-    centerPixels > 0 ? Math.max(0, centerLumSqSum / centerPixels - centerMean * centerMean) : 0;
-  const centerSkinRatio = centerPixels > 0 ? centerSkinPixels / centerPixels : 0;
-
-  const extraFeatures: number[] = [
-    Number((avgLuminance / 255).toFixed(4)),
-    Number(Math.min(1, avgLaplacian / 30).toFixed(4)),
-    Number(centerContrast.toFixed(4)),
-    Number((horizontalGradient / (totalLuminance + 1)).toFixed(4)),
-    Number((verticalGradient / (totalLuminance + 1)).toFixed(4)),
-  ];
-
-  const embedding: number[] = [...normalizedGrid];
-  for (let i = 0; i < 16; i++) {
-    const val = (normalizedGrid[i] * 1.5 + (extraFeatures[i % extraFeatures.length] || 0)) / 2;
-    embedding.push(Number(val.toFixed(4)));
-  }
-
-  let quality = 88;
-  if (avgLuminance < 35) {
-    quality -= 40;
-  } else if (avgLuminance > 225) {
-    quality -= 35;
-  }
-  if (avgLaplacian < 3) {
-    quality -= 30;
-  }
-  if (centerVariance < 80) {
-    quality -= 15;
-  }
-
-  const qualityScore = Math.max(10, Math.min(98, Math.round(quality)));
-  const hasTextureAndSubject = avgLaplacian >= 2 && (centerVariance >= 95 || centerSkinRatio >= 0.08);
-  const hasFace = avgLuminance >= 28 && avgLuminance <= 238 && hasTextureAndSubject;
+  const avgLuminance = totalLum / count;
+  const avgLaplacian = lapSum / count;
+  const lightingStatus: 'ok' | 'too_dark' | 'too_bright' =
+    avgLuminance < 32 ? 'too_dark' : avgLuminance > 232 ? 'too_bright' : 'ok';
 
   return {
     avgLuminance,
     avgLaplacian,
-    centerContrast,
-    centerVariance,
-    centerSkinRatio,
-    embedding,
-    qualityScore,
-    hasFace,
+    lightingStatus,
+    sharpnessOk: avgLaplacian >= 2.2,
+  };
+}
+
+function computeQualityScore(
+  detectionScore: number,
+  lightingStatus: 'ok' | 'too_dark' | 'too_bright',
+  sharpnessOk: boolean,
+  areaRatio: number
+): number {
+  let score = Math.round(detectionScore * 100);
+  if (areaRatio < 0.05) score -= 18;
+  else if (areaRatio >= 0.08 && areaRatio <= 0.6) score = Math.min(99, score + 6);
+  if (lightingStatus !== 'ok') score -= 22;
+  if (!sharpnessOk) score -= 15;
+  return Math.max(10, Math.min(99, score));
+}
+
+function scaleCanvasForDetection(sourceCanvas: HTMLCanvasElement, maxWidth = 480): HTMLCanvasElement {
+  if (sourceCanvas.width <= maxWidth) return sourceCanvas;
+  const scale = maxWidth / sourceCanvas.width;
+  const out = document.createElement('canvas');
+  out.width = Math.max(1, Math.round(sourceCanvas.width * scale));
+  out.height = Math.max(1, Math.round(sourceCanvas.height * scale));
+  const ctx = out.getContext('2d');
+  if (!ctx) return sourceCanvas;
+  ctx.drawImage(sourceCanvas, 0, 0, out.width, out.height);
+  return out;
+}
+
+/**
+ * Pipeline tunggal untuk mendeteksi wajah & mengekstrak descriptor 128-D dari sebuah Canvas.
+ * Dipakai bersama oleh Registrasi Wajah, Foto Drive Lama, Live Scan, dan Submit Presensi.
+ */
+async function detectWithDescriptorOnCanvas(canvas: HTMLCanvasElement) {
+  const workCanvas = scaleCanvasForDetection(canvas, 480);
+  const detections = await faceapi
+    .detectAllFaces(workCanvas, DETECTOR_OPTIONS())
+    .withFaceLandmarks(true)
+    .withFaceDescriptors();
+
+  return {
+    workWidth: workCanvas.width,
+    workHeight: workCanvas.height,
+    detections,
   };
 }
 
 /**
- * Deteksi wajah langsung (real-time) dari elemen <video> kamera tanpa jeda/lag.
+ * Ekstrak descriptor 128-D dari URL foto terdaftar (untuk upgrade otomatis data lama 32-D dari Google Drive).
+ */
+export async function computeDescriptorFromImageUrl(
+  imageUrl: string,
+  cacheKey?: string
+): Promise<{ embedding: number[]; qualityScore: number } | null> {
+  if (!imageUrl) return null;
+  if (cacheKey && photoDescriptorCache.has(cacheKey)) {
+    return { embedding: photoDescriptorCache.get(cacheKey)!, qualityScore: 85 };
+  }
+
+  const ready = await ensureFaceModelsLoaded();
+  if (!ready) return null;
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const timeout = window.setTimeout(() => resolve(null), 10000);
+
+    img.onload = async () => {
+      window.clearTimeout(timeout);
+      try {
+        const maxW = 480;
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+        if (!srcW || !srcH) {
+          resolve(null);
+          return;
+        }
+        const scale = srcW > maxW ? maxW / srcW : 1;
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(srcW * scale));
+        c.height = Math.max(1, Math.round(srcH * scale));
+        const ctx = c.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+
+        const { detections, workWidth, workHeight } = await detectWithDescriptorOnCanvas(c);
+        if (!detections || detections.length === 0) {
+          resolve(null);
+          return;
+        }
+        // Pilih wajah terbesar jika foto referensi kebetulan memiliki latar belakang lain
+        const sorted = [...detections].sort(
+          (a, b) => b.detection.box.area - a.detection.box.area
+        );
+        const primary = sorted[0];
+        const embedding = serializeDescriptor(primary.descriptor);
+        if (cacheKey) {
+          photoDescriptorCache.set(cacheKey, embedding);
+        }
+        const qualityMeta = measureCanvasQuality(c);
+        const areaRatio = primary.detection.box.area / Math.max(1, workWidth * workHeight);
+        resolve({
+          embedding,
+          qualityScore: computeQualityScore(
+            primary.detection.score,
+            qualityMeta.lightingStatus,
+            qualityMeta.sharpnessOk,
+            areaRatio
+          ),
+        });
+      } catch {
+        resolve(null);
+      }
+    };
+
+    img.onerror = () => {
+      window.clearTimeout(timeout);
+      resolve(null);
+    };
+
+    img.src = imageUrl;
+  });
+}
+
+/**
+ * Mengecek kecocokan sebuah descriptor terhadap kandidat wajah user lain di database.
+ */
+export function findBestOtherMatch(
+  liveEmbedding: number[],
+  otherCandidates: OtherFaceCandidate[] | undefined,
+  minMatchThreshold: number
+): OtherFaceCandidate | null {
+  if (!otherCandidates || otherCandidates.length === 0 || !isBiometricEmbedding(liveEmbedding)) {
+    return null;
+  }
+  let bestScore = 0;
+  let bestCandidate: OtherFaceCandidate | null = null;
+  for (const cand of otherCandidates) {
+    if (!isBiometricEmbedding(cand.embedding)) continue;
+    const score = calculateFaceSimilarity(liveEmbedding, cand.embedding);
+    if (score >= minMatchThreshold && score > bestScore) {
+      bestScore = score;
+      bestCandidate = cand;
+    }
+  }
+  return bestCandidate;
+}
+
+/**
+ * Deteksi & verifikasi wajah langsung (real-time) dari elemen <video> kamera.
  */
 export async function detectFaceLiveFromVideo(
   videoEl: HTMLVideoElement,
   options?: {
     mirrorHorizontal?: boolean;
     referenceEmbedding?: number[];
+    otherCandidates?: OtherFaceCandidate[];
     minMatchThreshold?: number;
+    requireRegistration?: boolean;
+    isRegistered?: boolean;
+    isResolvingReference?: boolean;
+    referenceError?: boolean;
   }
 ): Promise<LiveFaceDetectionResult | null> {
   if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
     return null;
   }
 
+  if (modelStatus !== 'ready') {
+    if (modelStatus === 'error') {
+      return {
+        status: 'model_error',
+        faceDetected: false,
+        multipleFaces: false,
+        isCentered: false,
+        qualityScore: 0,
+        lightingStatus: 'ok',
+        sharpnessOk: true,
+        statusText: 'Mesin Wajah Gagal Dimuat',
+        hintText: 'Muat ulang halaman atau klik Coba Ulang untuk memuat pendeteksi wajah.',
+      };
+    }
+    ensureFaceModelsLoaded().catch(() => {});
+    return {
+      status: 'loading_model',
+      faceDetected: false,
+      multipleFaces: false,
+      isCentered: false,
+      qualityScore: 0,
+      lightingStatus: 'ok',
+      sharpnessOk: true,
+      statusText: 'Menyiapkan Pendeteksi Wajah...',
+      hintText: 'Tunggu sebentar, model pengenalan wajah 128-D sedang dimuat.',
+    };
+  }
+
   if (!liveCanvas) {
     liveCanvas = document.createElement('canvas');
   }
-  const targetW = 160;
-  const targetH = 120;
+
+  const maxW = 420;
+  const scale = videoEl.videoWidth > maxW ? maxW / videoEl.videoWidth : 1;
+  const targetW = Math.max(160, Math.round(videoEl.videoWidth * scale));
+  const targetH = Math.max(120, Math.round(videoEl.videoHeight * scale));
   if (liveCanvas.width !== targetW) liveCanvas.width = targetW;
   if (liveCanvas.height !== targetH) liveCanvas.height = targetH;
 
@@ -226,96 +455,220 @@ export async function detectFaceLiveFromVideo(
     ctx.drawImage(videoEl, 0, 0, targetW, targetH);
   }
 
-  const imgData = ctx.getImageData(0, 0, targetW, targetH);
-  const features = extractFeaturesFromImageData(imgData);
+  const qualityMeta = measureCanvasQuality(liveCanvas);
+  const { detections, workWidth, workHeight } = await detectWithDescriptorOnCanvas(liveCanvas);
 
-  // Coba deteksi bounding box menggunakan Native FaceDetector jika didukung browser
-  let detectedBox: { x: number; y: number; width: number; height: number } | undefined;
-  const detector = getNativeFaceDetector();
-  if (detector) {
-    try {
-      const faces = await detector.detect(liveCanvas);
-      if (Array.isArray(faces) && faces.length > 0 && faces[0].boundingBox) {
-        const b = faces[0].boundingBox;
-        detectedBox = {
-          x: Math.max(0, Math.min(1, b.x / targetW)),
-          y: Math.max(0, Math.min(1, b.y / targetH)),
-          width: Math.max(0.05, Math.min(1, b.width / targetW)),
-          height: Math.max(0.05, Math.min(1, b.height / targetH)),
-        };
-      }
-    } catch {
-      // Abaikan jika browser menolak FaceDetector pada canvas ini
-    }
+  if (qualityMeta.lightingStatus === 'too_dark') {
+    return {
+      status: 'too_dark',
+      faceDetected: false,
+      multipleFaces: false,
+      isCentered: false,
+      qualityScore: 20,
+      lightingStatus: 'too_dark',
+      sharpnessOk: qualityMeta.sharpnessOk,
+      statusText: 'Pencahayaan Terlalu Gelap',
+      hintText: 'Cari tempat lebih terang agar wajah terbaca akurat.',
+    };
   }
 
-  const lightingStatus: 'ok' | 'too_dark' | 'too_bright' =
-    features.avgLuminance < 30 ? 'too_dark' : features.avgLuminance > 235 ? 'too_bright' : 'ok';
-  const sharpnessOk = features.avgLaplacian >= 2;
-
-  const boxCentered = detectedBox
-    ? (() => {
-        const cx = detectedBox.x + detectedBox.width / 2;
-        const cy = detectedBox.y + detectedBox.height / 2;
-        return cx >= 0.24 && cx <= 0.76 && cy >= 0.18 && cy <= 0.82;
-      })()
-    : features.centerVariance >= 95 || features.centerSkinRatio >= 0.1;
-
-  const faceDetected = Boolean(detectedBox) || (features.hasFace && boxCentered);
-
-  let similarityScore: number | undefined;
-  let isMatch: boolean | undefined;
-  const threshold = options?.minMatchThreshold ?? 0.75;
-
-  if (faceDetected && options?.referenceEmbedding && options.referenceEmbedding.length > 0) {
-    similarityScore = calculateFaceSimilarity(features.embedding, options.referenceEmbedding);
-    isMatch = similarityScore >= threshold;
+  if (qualityMeta.lightingStatus === 'too_bright') {
+    return {
+      status: 'too_bright',
+      faceDetected: false,
+      multipleFaces: false,
+      isCentered: false,
+      qualityScore: 25,
+      lightingStatus: 'too_bright',
+      sharpnessOk: qualityMeta.sharpnessOk,
+      statusText: 'Cahaya Terlalu Silau',
+      hintText: 'Hindari cahaya lampu atau matahari langsung.',
+    };
   }
 
-  let statusText = 'Mendeteksi Wajah...';
-  let hintText = 'Arahkan wajah ke tengah bingkai oval.';
-
-  if (lightingStatus === 'too_dark') {
-    statusText = 'Pencahayaan Terlalu Gelap';
-    hintText = 'Cari tempat lebih terang agar wajah terbaca jelas.';
-  } else if (lightingStatus === 'too_bright') {
-    statusText = 'Cahaya Terlalu Silau';
-    hintText = 'Hindari cahaya lampu/matahari langsung di belakang/depan.';
-  } else if (!faceDetected) {
-    statusText = 'Wajah Belum Terdeteksi';
-    hintText = 'Posisikan wajah di dalam bingkai oval menghadap kamera.';
-  } else if (similarityScore !== undefined) {
-    const pct = Math.round(similarityScore * 100);
-    if (isMatch) {
-      statusText = `Wajah Terdeteksi & Cocok (${pct}%)`;
-      hintText = 'Siap melakukan presensi sekarang.';
-    } else {
-      statusText = `Wajah Terdeteksi • Kecocokan ${pct}%`;
-      hintText = `Butuh minimal ${Math.round(threshold * 100)}%. Posisikan wajah lurus & terang.`;
-    }
-  } else {
-    statusText = `Wajah Terdeteksi • Kualitas ${features.qualityScore}%`;
-    hintText = features.qualityScore >= 60 ? 'Posisi & pencahayaan baik, siap direkam.' : 'Dekatkan wajah sedikit ke kamera.';
+  if (!detections || detections.length === 0) {
+    return {
+      status: 'no_face',
+      faceDetected: false,
+      multipleFaces: false,
+      isCentered: false,
+      qualityScore: 0,
+      lightingStatus: qualityMeta.lightingStatus,
+      sharpnessOk: qualityMeta.sharpnessOk,
+      statusText: 'Wajah Belum Terdeteksi',
+      hintText: 'Arahkan wajah lurus ke dalam bingkai oval menghadap kamera.',
+    };
   }
 
+  if (detections.length > 1) {
+    const firstBox = detections[0].detection.box;
+    return {
+      status: 'multiple_faces',
+      faceDetected: true,
+      multipleFaces: true,
+      isCentered: false,
+      qualityScore: 30,
+      lightingStatus: qualityMeta.lightingStatus,
+      sharpnessOk: qualityMeta.sharpnessOk,
+      isMatch: false,
+      box: {
+        x: Math.max(0, Math.min(1, firstBox.x / workWidth)),
+        y: Math.max(0, Math.min(1, firstBox.y / workHeight)),
+        width: Math.max(0.05, Math.min(1, firstBox.width / workWidth)),
+        height: Math.max(0.05, Math.min(1, firstBox.height / workHeight)),
+      },
+      statusText: 'Terdeteksi Lebih dari 1 Wajah',
+      hintText: 'Pastikan hanya 1 wajah pemilik akun yang berada di depan kamera.',
+    };
+  }
+
+  const primary = detections[0];
+  const rawBox = primary.detection.box;
+  const box = {
+    x: Math.max(0, Math.min(1, rawBox.x / workWidth)),
+    y: Math.max(0, Math.min(1, rawBox.y / workHeight)),
+    width: Math.max(0.05, Math.min(1, rawBox.width / workWidth)),
+    height: Math.max(0.05, Math.min(1, rawBox.height / workHeight)),
+  };
+
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+  const isCentered = cx >= 0.2 && cx <= 0.8 && cy >= 0.14 && cy <= 0.86;
+  const areaRatio = rawBox.area / Math.max(1, workWidth * workHeight);
+  const qualityScore = computeQualityScore(
+    primary.detection.score,
+    qualityMeta.lightingStatus,
+    qualityMeta.sharpnessOk,
+    areaRatio
+  );
+
+  // Mode registrasi wajah (tanpa verifikasi referensi)
+  if (!options?.requireRegistration && !options?.referenceEmbedding) {
+    return {
+      status: 'detected',
+      faceDetected: true,
+      multipleFaces: false,
+      isCentered,
+      qualityScore,
+      lightingStatus: qualityMeta.lightingStatus,
+      sharpnessOk: qualityMeta.sharpnessOk,
+      box,
+      statusText: isCentered
+        ? `Wajah Terdeteksi • Siap Direkam (${qualityScore}%)`
+        : 'Posisikan Wajah di Tengah Bingkai',
+      hintText: isCentered
+        ? 'Wajah terbaca jelas dengan akurasi biometrik tinggi. Klik Ambil Foto Wajah.'
+        : 'Geser wajah ke tengah bingkai oval agar hasil registrasi optimal.',
+    };
+  }
+
+  // Mode presensi: periksa status pendaftaran wajah di database
+  if (options?.isRegistered === false) {
+    return {
+      status: 'not_registered',
+      faceDetected: true,
+      multipleFaces: false,
+      isCentered,
+      qualityScore,
+      lightingStatus: qualityMeta.lightingStatus,
+      sharpnessOk: qualityMeta.sharpnessOk,
+      isMatch: false,
+      box,
+      statusText: 'Wajah Belum Terdaftar di Database',
+      hintText: 'Hubungi Admin atau Kepala Sekolah untuk merekam wajah Anda terlebih dahulu.',
+    };
+  }
+
+  if (options?.isResolvingReference) {
+    return {
+      status: 'legacy_photo_loading',
+      faceDetected: true,
+      multipleFaces: false,
+      isCentered,
+      qualityScore,
+      lightingStatus: qualityMeta.lightingStatus,
+      sharpnessOk: qualityMeta.sharpnessOk,
+      box,
+      statusText: 'Memuat Referensi Wajah Database...',
+      hintText: 'Tunggu sebentar, sistem sedang mencocokkan foto wajah terdaftar.',
+    };
+  }
+
+  if (options?.referenceError || !isBiometricEmbedding(options?.referenceEmbedding)) {
+    return {
+      status: 'legacy_unreadable',
+      faceDetected: true,
+      multipleFaces: false,
+      isCentered,
+      qualityScore,
+      lightingStatus: qualityMeta.lightingStatus,
+      sharpnessOk: qualityMeta.sharpnessOk,
+      isMatch: false,
+      box,
+      statusText: 'Perlu Registrasi Ulang Wajah',
+      hintText: 'Data wajah lama tidak dapat diverifikasi akurat. Minta Admin/KS memperbarui foto wajah Anda.',
+    };
+  }
+
+  const threshold = options.minMatchThreshold ?? 0.75;
+  const liveEmbedding = serializeDescriptor(primary.descriptor);
+  const distance = calculateEuclideanDistance(liveEmbedding, options.referenceEmbedding);
+  const similarityScore = calculateFaceSimilarity(liveEmbedding, options.referenceEmbedding);
+  const isMatch = similarityScore >= threshold;
+  const pct = Math.round(similarityScore * 100);
+  const minPct = Math.round(threshold * 100);
+
+  if (isMatch) {
+    return {
+      status: 'match',
+      faceDetected: true,
+      multipleFaces: false,
+      isCentered,
+      qualityScore,
+      lightingStatus: qualityMeta.lightingStatus,
+      sharpnessOk: qualityMeta.sharpnessOk,
+      similarityScore,
+      distance: Number(distance.toFixed(3)),
+      isMatch: true,
+      box,
+      statusText: `✓ Wajah Sesuai Database (${pct}%)`,
+      hintText: 'Wajah cocok dengan pemilik akun. Siap melakukan presensi sekarang.',
+    };
+  }
+
+  // Wajah tidak cocok: cek apakah cocok dengan akun lain di database
+  const otherMatch = findBestOtherMatch(liveEmbedding, options.otherCandidates, threshold);
   return {
-    faceDetected,
-    isCentered: boxCentered,
-    qualityScore: features.qualityScore,
-    lightingStatus,
-    sharpnessOk,
+    status: 'mismatch',
+    faceDetected: true,
+    multipleFaces: false,
+    isCentered,
+    qualityScore,
+    lightingStatus: qualityMeta.lightingStatus,
+    sharpnessOk: qualityMeta.sharpnessOk,
     similarityScore,
-    isMatch,
-    box: detectedBox,
-    statusText,
-    hintText,
+    distance: Number(distance.toFixed(3)),
+    isMatch: false,
+    matchedOtherUser: Boolean(otherMatch),
+    matchedOtherUserName: otherMatch?.userName,
+    box,
+    statusText: otherMatch
+      ? `Wajah Tidak Sesuai Akun (${pct}%)`
+      : `Wajah Tidak Sesuai Database (${pct}%)`,
+    hintText: otherMatch
+      ? `Terdeteksi wajah milik akun lain. Gunakan wajah pemilik akun (min. ${minPct}%).`
+      : `Kecocokan ${pct}% di bawah batas ${minPct}%. Pastikan wajah sesuai pemilik akun & menghadap lurus.`,
   };
 }
 
 /**
- * Mengecilkan foto bukti wajah menjadi thumbnail JPEG ringkas (maks 280px) agar hemat kuota localStorage & cepat tersinkron ke Cloud
+ * Mengecilkan foto bukti wajah menjadi thumbnail JPEG ringkas (maks 360px).
  */
-function buildCompactThumbnailDataUrl(sourceCanvas: HTMLCanvasElement, maxDim = 280, quality = 0.72): string {
+function buildCompactThumbnailDataUrl(
+  sourceCanvas: HTMLCanvasElement,
+  maxDim = 360,
+  quality = 0.78
+): string {
   try {
     const srcW = sourceCanvas.width || maxDim;
     const srcH = sourceCanvas.height || maxDim;
@@ -330,73 +683,85 @@ function buildCompactThumbnailDataUrl(sourceCanvas: HTMLCanvasElement, maxDim = 
     thumbCanvas.height = dstH;
     const thumbCtx = thumbCanvas.getContext('2d');
     if (!thumbCtx) {
-      return sourceCanvas.toDataURL('image/jpeg', 0.65);
+      return sourceCanvas.toDataURL('image/jpeg', 0.72);
     }
     thumbCtx.drawImage(sourceCanvas, 0, 0, dstW, dstH);
     return thumbCanvas.toDataURL('image/jpeg', quality);
   } catch {
-    return sourceCanvas.toDataURL('image/jpeg', 0.65);
+    return sourceCanvas.toDataURL('image/jpeg', 0.72);
   }
 }
 
 /**
- * Mengekstrak vektor fitur wajah dari sebuah Canvas HTML5
+ * Mengekstrak descriptor biometrik 128-D dari sebuah Canvas HTML5.
+ * Menggunakan pipeline yang 100% identik dengan deteksi live & verifikasi presensi.
  */
-export function analyzeFaceFromCanvas(canvas: HTMLCanvasElement): FaceAnalysisResult {
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) {
+export async function analyzeFaceFromCanvas(
+  canvas: HTMLCanvasElement
+): Promise<FaceAnalysisResult> {
+  const ready = await ensureFaceModelsLoaded();
+  if (!ready) {
     return {
       hasFace: false,
       qualityScore: 0,
       embedding: [],
-      photoDataUrl: '',
-      feedbackMessage: 'Konteks grafis browser tidak tersedia.',
+      photoDataUrl: buildCompactThumbnailDataUrl(canvas, 360, 0.78),
+      feedbackMessage: 'Model pendeteksi wajah belum berhasil dimuat. Coba ulangi beberapa saat lagi.',
     };
   }
 
-  const width = canvas.width;
-  const height = canvas.height;
-  const imgData = ctx.getImageData(0, 0, width, height);
-  const { embedding, qualityScore, hasFace } = extractFeaturesFromImageData(imgData);
+  const qualityMeta = measureCanvasQuality(canvas);
+  const { detections, workWidth, workHeight } = await detectWithDescriptorOnCanvas(canvas);
+  const photoDataUrl = buildCompactThumbnailDataUrl(canvas, 360, 0.78);
+
+  if (!detections || detections.length === 0) {
+    return {
+      hasFace: false,
+      multipleFaces: false,
+      qualityScore: 0,
+      embedding: [],
+      photoDataUrl,
+      feedbackMessage:
+        'Wajah tidak terdeteksi di dalam foto. Pastikan pencahayaan cukup terang dan wajah menghadap lurus ke kamera.',
+    };
+  }
+
+  if (detections.length > 1) {
+    return {
+      hasFace: false,
+      multipleFaces: true,
+      qualityScore: 25,
+      embedding: [],
+      photoDataUrl,
+      feedbackMessage:
+        'Terdeteksi lebih dari 1 wajah di dalam bingkai. Pastikan hanya 1 wajah yang berada di depan kamera.',
+    };
+  }
+
+  const primary = detections[0];
+  const areaRatio = primary.detection.box.area / Math.max(1, workWidth * workHeight);
+  const qualityScore = computeQualityScore(
+    primary.detection.score,
+    qualityMeta.lightingStatus,
+    qualityMeta.sharpnessOk,
+    areaRatio
+  );
+  const embedding = serializeDescriptor(primary.descriptor);
+  // Simpan versi resolusi tinggi (720px, JPEG 0.88) untuk diarsipkan rapi di folder Google Drive
+  const drivePhotoDataUrl = buildCompactThumbnailDataUrl(canvas, 720, 0.88);
 
   return {
-    hasFace,
+    hasFace: true,
+    multipleFaces: false,
     qualityScore,
     embedding,
-    photoDataUrl: buildCompactThumbnailDataUrl(canvas, 280, 0.72),
-    feedbackMessage: !hasFace
-      ? 'Wajah tidak terdeteksi jelas. Pastikan ruangan cukup terang dan wajah menghadap ke kamera.'
-      : qualityScore < 50
-      ? 'Kualitas foto kurang optimal. Coba tingkatkan pencahayaan atau dekatkan wajah ke kamera.'
-      : 'Kualitas foto wajah sangat baik.',
+    photoDataUrl,
+    drivePhotoDataUrl,
+    feedbackMessage:
+      qualityMeta.lightingStatus === 'too_dark'
+        ? 'Wajah terdeteksi, namun foto agak gelap. Disarankan tambah cahaya agar presensi makin akurat.'
+        : qualityScore < 55
+        ? 'Wajah terdeteksi, namun posisi agak jauh/buram. Dekatkan wajah untuk akurasi terbaik.'
+        : 'Wajah terdeteksi sangat jelas & foto berkualitas tinggi siap disimpan ke Drive.',
   };
-}
-
-/**
- * Menghitung tingkat kecocokan (kemiripan Cosine) antara 2 vektor wajah
- * Nilai kembalian berupa persentase: 0.0 s/d 1.0 (misal 0.88 = 88% mirip)
- */
-export function calculateFaceSimilarity(embeddingA: number[], embeddingB: number[]): number {
-  if (!embeddingA.length || !embeddingB.length || embeddingA.length !== embeddingB.length) {
-    return 0;
-  }
-
-  let dotProduct = 0;
-  let normA = 0;
-  let normB = 0;
-
-  for (let i = 0; i < embeddingA.length; i++) {
-    dotProduct += embeddingA[i] * embeddingB[i];
-    normA += embeddingA[i] * embeddingA[i];
-    normB += embeddingB[i] * embeddingB[i];
-  }
-
-  if (normA === 0 || normB === 0) return 0;
-
-  const cosineSimilarity = dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
-
-  // Pemetaan non-linear untuk merefleksikan margin toleransi biometrik
-  // Cosine sim biasanya berkisar 0.70 - 0.99 untuk orang yang sama
-  const normalized = Math.max(0, Math.min(1, (cosineSimilarity - 0.6) / 0.4));
-  return Number(normalized.toFixed(3));
 }

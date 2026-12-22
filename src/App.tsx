@@ -17,7 +17,7 @@ import {
 import { LoginForm } from './components/auth/LoginForm';
 import { Shell } from './components/layout/Shell';
 import { OverviewDashboard } from './components/dashboard/OverviewDashboard';
-import { AlertCircle } from 'lucide-react';
+import { AlertCircle, ScanFace } from 'lucide-react';
 import {
   startAppsScriptRealtimeSync,
   pullChangesFromAppsScript,
@@ -47,6 +47,11 @@ const FaceRegistryManager = lazy(() =>
 const AttendanceSelfService = lazy(() =>
   import('./components/attendance/AttendanceSelfService').then((m) => ({
     default: m.AttendanceSelfService,
+  }))
+);
+const SelfFaceEnrollment = lazy(() =>
+  import('./components/attendance/SelfFaceEnrollment').then((m) => ({
+    default: m.SelfFaceEnrollment,
   }))
 );
 const AttendanceHistoryView = lazy(() =>
@@ -204,6 +209,25 @@ export default function App() {
 
       case 'presensi':
         return <AttendanceSelfService currentUser={currentUser} initialTab="presensi" />;
+
+      case 'rekam_wajah':
+        return (
+          <div className="space-y-6">
+            <div className="bg-gradient-to-r from-purple-900 via-indigo-950 to-slate-900 text-white rounded-3xl p-6 sm:p-8 shadow-xl relative overflow-hidden">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-purple-500/20 border border-purple-400/30 text-purple-200 text-xs font-semibold mb-3">
+                <ScanFace className="w-3.5 h-3.5" />
+                <span>Izin &amp; Perekaman Wajah</span>
+              </div>
+              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
+                Perekaman Wajah Mandiri
+              </h1>
+              <p className="text-purple-100/80 text-xs sm:text-sm mt-1 max-w-xl leading-relaxed">
+                Ajukan izin ke Admin terlebih dahulu. Setelah disetujui, rekam wajah berkualitas tinggi untuk tersimpan rapi di folder Google Drive dan dipakai saat presensi.
+              </p>
+            </div>
+            <SelfFaceEnrollment currentUser={currentUser} />
+          </div>
+        );
 
       case 'riwayat':
         return (

@@ -35,6 +35,14 @@ export const NAVIGATION_ITEMS: NavItem[] = [
     group: 'utama',
   },
   {
+    id: 'rekam_wajah',
+    label: 'Perekaman Wajah',
+    iconName: 'ScanFace',
+    description: 'Minta izin Admin dan rekam foto wajah berkualitas tinggi ke Google Drive.',
+    roles: ['kepala_sekolah', 'admin', 'karyawan'],
+    group: 'utama',
+  },
+  {
     id: 'riwayat',
     label: 'Riwayat Presensi',
     iconName: 'CalendarCheck',

@@ -21,18 +21,23 @@ import {
   Sparkles,
   Info,
   X,
+  Clock,
+  Check,
 } from 'lucide-react';
 import { User, FaceRegistryItem } from '../../types';
 import {
   getAllUsers,
   getAllFaceRegistry,
   registerOrUpdateFace,
+  reviewFaceRegistrationRequest,
   toggleFaceStatus,
   deleteFaceRegistry,
 } from '../../services/storage';
 import {
   analyzeFaceFromCanvas,
   detectFaceLiveFromVideo,
+  ensureFaceModelsLoaded,
+  isBiometricEmbedding,
   FaceAnalysisResult,
   LiveFaceDetectionResult,
 } from '../../services/faceService';
@@ -110,6 +115,11 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
   const [analysisResult, setAnalysisResult] = useState<FaceAnalysisResult | null>(null);
   const [liveDetection, setLiveDetection] = useState<LiveFaceDetectionResult | null>(null);
   const [deleteTargetItem, setDeleteTargetItem] = useState<FaceRegistryItem | null>(null);
+  const [modelReady, setModelReady] = useState(false);
+  const [modelError, setModelError] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [rejectTargetItem, setRejectTargetItem] = useState<FaceRegistryItem | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -206,6 +216,21 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
     };
   }, [isCameraModalOpen, selectedUser?.id, cameraFacing, analysisResult, cameraRetryTick]);
 
+  // Preload model biometrik wajah 128-D saat modal perekaman dibuka
+  useEffect(() => {
+    if (!isCameraModalOpen) return;
+    let cancelled = false;
+    setModelError(false);
+    ensureFaceModelsLoaded().then((ok) => {
+      if (cancelled) return;
+      setModelReady(ok);
+      setModelError(!ok);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isCameraModalOpen]);
+
   // Deteksi wajah live otomatis saat kamera aktif di modal perekaman
   useEffect(() => {
     if (!isCameraModalOpen || !isCameraReady || analysisResult) return;
@@ -218,9 +243,17 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
       try {
         const res = await detectFaceLiveFromVideo(videoRef.current, {
           mirrorHorizontal: cameraFacing === 'user',
+          requireRegistration: false,
         });
         if (!cancelled && res) {
           setLiveDetection(res);
+          if (res.status === 'model_error') {
+            setModelError(true);
+            setModelReady(false);
+          } else if (res.status !== 'loading_model') {
+            setModelReady(true);
+            setModelError(false);
+          }
         }
       } finally {
         isScanning = false;
@@ -270,32 +303,38 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
     setCameraRetryTick((t) => t + 1);
   };
 
-  const capturePhotoAndAnalyze = () => {
+  const capturePhotoAndAnalyze = async () => {
     if (!videoRef.current) return;
     setIsCapturing(true);
+    setCameraError(null);
 
-    const canvas = captureVideoFrameToCanvas(videoRef.current, cameraFacing === 'user');
-    if (!canvas) {
+    try {
+      const canvas = captureVideoFrameToCanvas(videoRef.current, cameraFacing === 'user');
+      if (!canvas) {
+        setCameraError('Kamera belum siap menampilkan gambar. Tunggu sebentar lalu coba lagi.');
+        return;
+      }
+
+      const result = await analyzeFaceFromCanvas(canvas);
+      setAnalysisResult(result);
+    } finally {
       setIsCapturing(false);
-      setCameraError('Kamera belum siap menampilkan gambar. Tunggu sebentar lalu coba lagi.');
-      return;
     }
-
-    const result = analyzeFaceFromCanvas(canvas);
-    setAnalysisResult(result);
-    setIsCapturing(false);
   };
 
   const handleSaveToRegistry = () => {
-    if (!selectedUser || !analysisResult || !analysisResult.hasFace) return;
+    if (!selectedUser || !analysisResult || !analysisResult.hasFace || !isBiometricEmbedding(analysisResult.embedding)) return;
 
+    setIsSaving(true);
     const res = registerOrUpdateFace(currentUser, {
       userId: selectedUser.id,
       faceEmbedding: analysisResult.embedding,
       registeredPhotoRef: analysisResult.photoDataUrl,
+      drivePhotoDataUrl: analysisResult.drivePhotoDataUrl,
       cameraUsed: cameraFacing,
       qualityScore: analysisResult.qualityScore,
     });
+    setIsSaving(false);
 
     if (res.success) {
       setFeedback({ type: 'success', message: 'Tersimpan' });
@@ -304,6 +343,34 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
     } else {
       setFeedback({ type: 'error', message: res.message });
     }
+  };
+
+  const handleApproveRequest = (item: FaceRegistryItem) => {
+    const res = reviewFaceRegistrationRequest(currentUser, item.id, 'disetujui');
+    if (res.success) {
+      setFeedback({ type: 'success', message: res.message });
+      loadData();
+    } else {
+      setFeedback({ type: 'error', message: res.message });
+    }
+  };
+
+  const handleConfirmRejectRequest = () => {
+    if (!rejectTargetItem) return;
+    const res = reviewFaceRegistrationRequest(
+      currentUser,
+      rejectTargetItem.id,
+      'ditolak',
+      rejectReason.trim() || undefined
+    );
+    if (res.success) {
+      setFeedback({ type: 'success', message: res.message });
+      loadData();
+    } else {
+      setFeedback({ type: 'error', message: res.message });
+    }
+    setRejectTargetItem(null);
+    setRejectReason('');
   };
 
   const handleToggleStatus = (item: FaceRegistryItem) => {
@@ -338,10 +405,17 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
     return true;
   });
 
+  const pendingRequests = registry.filter((r) => r.requestStatus === 'menunggu');
+
   const stats = {
     total: users.length,
-    registered: users.filter((u) => registry.some((r) => r.userId === u.id && r.isActive)).length,
-    unregistered: users.filter((u) => !registry.some((r) => r.userId === u.id && r.isActive)).length,
+    registered: users.filter((u) =>
+      registry.some((r) => r.userId === u.id && r.isActive && Array.isArray(r.faceEmbedding) && r.faceEmbedding.length > 0)
+    ).length,
+    unregistered: users.filter(
+      (u) => !registry.some((r) => r.userId === u.id && r.isActive && Array.isArray(r.faceEmbedding) && r.faceEmbedding.length > 0)
+    ).length,
+    pending: pendingRequests.length,
   };
 
   return (
@@ -406,8 +480,74 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
         </div>
       )}
 
+      {/* Panel Persetujuan Izin Rekam Wajah Mandiri */}
+      {pendingRequests.length > 0 && (
+        <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 sm:p-5 shadow-xs space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-amber-950 font-extrabold text-sm">
+              <Clock className="w-5 h-5 text-amber-600 shrink-0" />
+              <span>Permintaan Izin Rekam Wajah ({pendingRequests.length} Menunggu)</span>
+            </div>
+            <span className="px-2.5 py-0.5 rounded-full bg-amber-200 text-amber-900 text-[10px] font-extrabold uppercase">
+              Perlu Persetujuan Admin
+            </span>
+          </div>
+          <p className="text-xs text-amber-900/90 leading-relaxed">
+            Setujui permintaan agar staf, guru, karyawan, atau kepala sekolah dapat merekam foto wajah berkualitas tinggi langsung ke folder <strong>Database Wajah</strong> di Google Drive.
+          </p>
+          <div className="space-y-2">
+            {pendingRequests.map((req) => (
+              <div
+                key={`pending-${req.id}`}
+                className="bg-white rounded-xl border border-amber-200 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-extrabold text-slate-900 text-xs sm:text-sm">{req.userName}</span>
+                    <span className="text-[10px] font-mono text-slate-500">NIP: {req.nip}</span>
+                    <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-purple-100 text-purple-800">
+                      {req.role.replace('_', ' ')}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 mt-0.5">
+                    Alasan: <span className="font-medium text-slate-800">{req.requestNote || 'Perekaman wajah'}</span>
+                    {req.requestedAt && (
+                      <span className="text-slate-400">
+                        {' '}
+                        &bull; {new Date(req.requestedAt).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })}
+                      </span>
+                    )}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleApproveRequest(req)}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer shadow-2xs"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Setujui</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRejectTargetItem(req);
+                      setRejectReason('');
+                    }}
+                    className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Tolak</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Metrics Row */}
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs">
           <span className="text-[11px] font-bold text-slate-400 uppercase">Total Civitas</span>
           <div className="text-xl font-extrabold text-slate-900 mt-1">{stats.total} Orang</div>
@@ -419,6 +559,10 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
         <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs">
           <span className="text-[11px] font-bold text-rose-600 uppercase">Belum Terdaftar</span>
           <div className="text-xl font-extrabold text-rose-700 mt-1">{stats.unregistered} Orang</div>
+        </div>
+        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs">
+          <span className="text-[11px] font-bold text-amber-600 uppercase">Izin Menunggu</span>
+          <div className="text-xl font-extrabold text-amber-700 mt-1">{stats.pending} Orang</div>
         </div>
       </div>
 
@@ -474,7 +618,11 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
             <tbody className="divide-y divide-slate-100">
               {filteredUsers.map((u) => {
                 const faceData = registry.find((r) => r.userId === u.id);
-                const isRegistered = !!faceData && faceData.isActive;
+                const hasEmbedding = Boolean(
+                  faceData && Array.isArray(faceData.faceEmbedding) && faceData.faceEmbedding.length > 0
+                );
+                const isRegistered = Boolean(faceData && faceData.isActive && hasEmbedding);
+                const reqStatus = faceData?.requestStatus;
 
                 return (
                   <tr key={u.id} className="hover:bg-slate-50 transition-colors">
@@ -514,27 +662,53 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
                             <CheckCircle className="w-3 h-3" /> Wajah Terdaftar
                           </span>
                           <div className="text-[10px] text-slate-400">
-                            Skor Kualitas: {faceData.qualityScore}%
+                            Skor Kualitas: {faceData!.qualityScore}%
                           </div>
+                          {!isBiometricEmbedding(faceData!.faceEmbedding) && (
+                            <div className="text-[10px] font-bold text-amber-700">
+                              Perlu rekam ulang untuk akurasi 128-D
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200">
                           <XCircle className="w-3 h-3" /> Belum Terdaftar
                         </span>
                       )}
+                      {reqStatus === 'menunggu' && (
+                        <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                          <Clock className="w-2.5 h-2.5" /> Menunggu Izin Rekam
+                        </div>
+                      )}
+                      {reqStatus === 'disetujui' && (
+                        <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                          <Check className="w-2.5 h-2.5" /> Izin Rekam Aktif
+                        </div>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
+                      <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                        {faceData && reqStatus === 'menunggu' && (
+                          <button
+                            type="button"
+                            onClick={() => handleApproveRequest(faceData)}
+                            className="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs flex items-center gap-1 cursor-pointer"
+                            title="Setujui izin rekam wajah mandiri"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Setujui</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => openRegisterModal(u)}
-                          className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-semibold text-xs shadow-xs transition-colors flex items-center gap-1"
+                          className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-semibold text-xs shadow-xs transition-colors flex items-center gap-1 cursor-pointer"
                         >
                           <Camera className="w-3.5 h-3.5" />
                           <span>{isRegistered ? 'Pembaruan Wajah' : 'Daftarkan Wajah'}</span>
                         </button>
 
-                        {faceData && (
+                        {faceData && hasEmbedding && (
                           <>
                             <button
                               type="button"
@@ -595,7 +769,15 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
 
             {/* Video Viewport / Capture Area */}
             <div className="mt-4 space-y-4">
-              <div className="relative aspect-4/3 bg-slate-900 rounded-2xl overflow-hidden shadow-inner flex items-center justify-center border-2 border-purple-500/40">
+              <div
+                className={`relative aspect-4/3 bg-slate-900 rounded-2xl overflow-hidden shadow-inner flex items-center justify-center border-3 transition-colors ${
+                  !analysisResult && (liveDetection?.multipleFaces || liveDetection?.status === 'model_error')
+                    ? 'border-rose-500 ring-4 ring-rose-500/30'
+                    : !analysisResult && liveDetection?.status === 'detected'
+                    ? 'border-emerald-500 ring-4 ring-emerald-500/20'
+                    : 'border-purple-500/40'
+                }`}
+              >
                 {analysisResult ? (
                   <img
                     src={analysisResult.photoDataUrl}
@@ -615,7 +797,11 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
                 {/* Face Scanning Guide Overlay (Oval) + Bounding Box */}
                 {!analysisResult && liveDetection?.box && (
                   <div
-                    className="absolute border-2 border-emerald-400 rounded-xl pointer-events-none transition-all duration-150 shadow-[0_0_12px_rgba(16,185,129,0.45)]"
+                    className={`absolute border-2 rounded-xl pointer-events-none transition-all duration-150 ${
+                      liveDetection.multipleFaces
+                        ? 'border-rose-500 shadow-[0_0_16px_rgba(244,63,94,0.6)]'
+                        : 'border-emerald-400 shadow-[0_0_12px_rgba(16,185,129,0.45)]'
+                    }`}
                     style={{
                       left: `${liveDetection.box.x * 100}%`,
                       top: `${liveDetection.box.y * 100}%`,
@@ -628,20 +814,26 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
                 <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
                   <div
                     className={`w-52 h-64 rounded-full border-2 border-dashed shadow-[0_0_0_9999px_rgba(0,0,0,0.25)] flex items-end justify-center pb-3 transition-colors ${
-                      !analysisResult && liveDetection?.faceDetected
+                      !analysisResult && liveDetection?.multipleFaces
+                        ? 'border-rose-500'
+                        : !analysisResult && liveDetection?.status === 'detected'
                         ? 'border-emerald-400'
                         : 'border-white/70'
                     }`}
                   >
                     <span
-                      className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold ${
-                        !analysisResult && liveDetection?.faceDetected
+                      className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold text-center ${
+                        !analysisResult && liveDetection?.multipleFaces
+                          ? 'bg-rose-600 text-white'
+                          : !analysisResult && liveDetection?.status === 'detected'
                           ? 'bg-emerald-600/90 text-white'
                           : 'bg-slate-900/75 text-white/90'
                       }`}
                     >
                       {analysisResult
-                        ? 'Pratinjau Foto Wajah'
+                        ? analysisResult.hasFace
+                          ? 'Wajah 128-D Siap Disimpan'
+                          : 'Wajah Belum Valid'
                         : liveDetection?.statusText || 'Posisikan Wajah di Sini'}
                     </span>
                   </div>
@@ -651,6 +843,26 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
                 <div className="absolute top-3 left-3 px-2 py-1 bg-slate-900/75 backdrop-blur-xs text-white rounded-lg text-[10px] font-semibold">
                   {cameraFacing === 'user' ? 'Kamera Depan' : 'Kamera Belakang'}
                 </div>
+
+                {/* Error Muat Model */}
+                {!analysisResult && modelError && (
+                  <div className="absolute bottom-3 left-3 right-3 px-3 py-2 bg-rose-600/95 text-white rounded-xl text-[11px] font-bold flex items-center justify-between gap-2 z-20">
+                    <span>Pendeteksi wajah gagal dimuat.</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setModelError(false);
+                        ensureFaceModelsLoaded(true).then((ok) => {
+                          setModelReady(ok);
+                          setModelError(!ok);
+                        });
+                      }}
+                      className="px-2 py-1 rounded-lg bg-white text-rose-700 text-[10px] font-extrabold cursor-pointer"
+                    >
+                      Coba Ulang
+                    </button>
+                  </div>
+                )}
 
                 {/* Overlay Memuat / Error Kamera */}
                 {!analysisResult && (isCameraStarting || (!isCameraReady && !cameraError)) && (
@@ -679,7 +891,9 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
               {!analysisResult && liveDetection && isCameraReady && (
                 <div
                   className={`px-3 py-2 rounded-xl border text-[11px] font-medium flex items-center justify-between gap-2 ${
-                    liveDetection.faceDetected
+                    liveDetection.multipleFaces || liveDetection.status === 'model_error'
+                      ? 'bg-rose-50 border-rose-200 text-rose-900'
+                      : liveDetection.status === 'detected'
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                       : 'bg-amber-50 border-amber-200 text-amber-900'
                   }`}
@@ -712,11 +926,19 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
                   <button
                     type="button"
                     onClick={capturePhotoAndAnalyze}
-                    disabled={isCapturing || !isCameraReady || Boolean(cameraError)}
+                    disabled={isCapturing || !isCameraReady || Boolean(cameraError) || !modelReady}
                     className="px-5 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-md transition-colors flex items-center gap-1.5 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
                   >
                     <Camera className="w-4 h-4" />
-                    <span>{isCameraReady ? 'Ambil Foto Wajah' : 'Menyiapkan Kamera...'}</span>
+                    <span>
+                      {isCapturing
+                        ? 'Menganalisis Wajah...'
+                        : !modelReady
+                        ? 'Menyiapkan Pendeteksi...'
+                        : isCameraReady
+                        ? 'Ambil Foto Wajah'
+                        : 'Menyiapkan Kamera...'}
+                    </span>
                   </button>
                 )}
               </div>
@@ -727,7 +949,7 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
                   className={`p-4 rounded-2xl border text-xs space-y-2 ${
                     analysisResult.hasFace
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-rose-50 border-rose-200 text-rose-900'
                   }`}
                 >
                   <div className="flex items-center justify-between font-bold">
@@ -750,13 +972,54 @@ export const FaceRegistryManager: React.FC<FaceRegistryManagerProps> = ({ curren
                 <button
                   type="button"
                   onClick={handleSaveToRegistry}
-                  disabled={!analysisResult || !analysisResult.hasFace}
+                  disabled={!analysisResult || !analysisResult.hasFace || isSaving}
                   className="px-5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-md disabled:opacity-40 transition-all flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
                 >
                   <CheckCircle className="w-4 h-4" />
-                  <span>Simpan ke Database Wajah</span>
+                  <span>{isSaving ? 'Menyimpan...' : 'Simpan ke Database Wajah'}</span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Penolakan Izin Rekam Wajah */}
+      {rejectTargetItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center gap-2 text-rose-700 font-extrabold text-sm">
+              <XCircle className="w-5 h-5 shrink-0" />
+              <span>Tolak Izin Rekam Wajah?</span>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Tolak permintaan rekam wajah dari <strong>{rejectTargetItem.userName}</strong>. Anda dapat menambahkan catatan alasan di bawah.
+            </p>
+            <input
+              type="text"
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="Contoh: Silakan temui Admin terlebih dahulu"
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500"
+            />
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setRejectTargetItem(null);
+                  setRejectReason('');
+                }}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmRejectRequest}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Ya, Tolak Izin
+              </button>
             </div>
           </div>
         </div>

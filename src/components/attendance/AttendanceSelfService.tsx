@@ -29,7 +29,9 @@ import {
   Check,
   Sliders,
   Save,
+  ScanFace,
 } from 'lucide-react';
+import { SelfFaceEnrollment } from './SelfFaceEnrollment';
 import {
   User,
   AttendanceType,
@@ -44,6 +46,7 @@ import {
   getAllDepartments,
   updateSchedule,
   getFaceRegistryByUserId,
+  getAllFaceRegistry,
   recordAttendance,
   getAttendanceForUser,
   getAllAttendanceRecords,
@@ -55,9 +58,15 @@ import {
 import {
   analyzeFaceFromCanvas,
   calculateFaceSimilarity,
+  computeDescriptorFromImageUrl,
   detectFaceLiveFromVideo,
+  ensureFaceModelsLoaded,
+  findBestOtherMatch,
+  isBiometricEmbedding,
   LiveFaceDetectionResult,
+  OtherFaceCandidate,
 } from '../../services/faceService';
+import { fetchFacePhotoUrl } from '../../services/appsScriptSync';
 import {
   acquireCameraStream,
   attachStreamToVideo,
@@ -69,7 +78,7 @@ import { TimeInput24 } from '../common/TimeInput24';
 
 interface AttendanceSelfServiceProps {
   currentUser: User;
-  initialTab?: 'presensi' | 'riwayat';
+  initialTab?: 'presensi' | 'riwayat' | 'rekam_wajah';
 }
 
 // Rumus Haversine untuk kalkulasi jarak GPS
@@ -106,7 +115,7 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
   const [liveUser, setLiveUser] = useState<User>(currentUser);
   const [allAttendanceRecords, setAllAttendanceRecords] = useState<AttendanceRecord[]>([]);
   const [userRecords, setUserRecords] = useState<AttendanceRecord[]>([]);
-  const [activeTab, setActiveTab] = useState<'presensi' | 'riwayat'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'presensi' | 'riwayat' | 'rekam_wajah'>(initialTab);
   const [previewPhoto, setPreviewPhoto] = useState<{ url: string; title: string } | null>(null);
 
   // Riwayat State (Bisa cek hari ini maupun hari sebelumnya)
@@ -131,6 +140,12 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
   const [liveDetection, setLiveDetection] = useState<LiveFaceDetectionResult | null>(null);
   const [autoSubmitOnMatch, setAutoSubmitOnMatch] = useState<boolean>(false);
   const [capturedSnapshot, setCapturedSnapshot] = useState<string | null>(null);
+  const [faceMismatchAlert, setFaceMismatchAlert] = useState<{ title: string; detail: string } | null>(null);
+  const [resolvedReferenceEmbedding, setResolvedReferenceEmbedding] = useState<number[] | null>(null);
+  const [isRegisteredActive, setIsRegisteredActive] = useState<boolean>(false);
+  const [isResolvingReference, setIsResolvingReference] = useState<boolean>(false);
+  const [referenceError, setReferenceError] = useState<boolean>(false);
+  const [faceRegistryVersion, setFaceRegistryVersion] = useState<number>(0);
 
   // Processing & Feedback State
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
@@ -393,6 +408,7 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
 
     const handleSync = () => {
       loadData();
+      setFaceRegistryVersion((v) => v + 1);
     };
     window.addEventListener('kitarajin_cloud_sync', handleSync);
     window.addEventListener('kitarajin_settings_updated', handleSync);
@@ -468,7 +484,87 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
     };
   }, [activeTab, cameraFacing, cameraRetryTick, currentUser.id]);
 
-  // Deteksi wajah REAL-TIME langsung pada kamera presensi (350ms interval)
+  // Preload model biometrik wajah 128-D & siapkan descriptor referensi milik user login
+  useEffect(() => {
+    if (activeTab !== 'presensi') return;
+    let cancelled = false;
+
+    const hydrateReference = async () => {
+      const reg = getFaceRegistryByUserId(currentUser.id);
+      if (!reg || !reg.isActive) {
+        if (!cancelled) {
+          setIsRegisteredActive(false);
+          setResolvedReferenceEmbedding(null);
+          setIsResolvingReference(false);
+          setReferenceError(false);
+        }
+        return;
+      }
+
+      if (!cancelled) {
+        setIsRegisteredActive(true);
+        setReferenceError(false);
+      }
+
+      // Pastikan model biometrik termuat terlebih dahulu
+      await ensureFaceModelsLoaded();
+      if (cancelled) return;
+
+      // Jika data di database sudah berformat 128-D, pakai langsung
+      if (isBiometricEmbedding(reg.faceEmbedding)) {
+        setResolvedReferenceEmbedding(reg.faceEmbedding);
+        setIsResolvingReference(false);
+        setReferenceError(false);
+        return;
+      }
+
+      // Upgrade otomatis di memori dari foto terdaftar / Google Drive jika masih format lama 32-D
+      setIsResolvingReference(true);
+      setResolvedReferenceEmbedding(null);
+      try {
+        let photoUrl = reg.registeredPhotoRef || '';
+        if (!photoUrl && reg.registeredPhotoFileId) {
+          photoUrl = (await fetchFacePhotoUrl(reg.registeredPhotoFileId)) || '';
+        }
+        if (cancelled) return;
+        if (!photoUrl) {
+          setReferenceError(true);
+          return;
+        }
+        const cacheKey = `${reg.userId}:${reg.updatedAt || reg.registeredPhotoFileId || ''}`;
+        const extracted = await computeDescriptorFromImageUrl(photoUrl, cacheKey);
+        if (cancelled) return;
+        if (extracted && isBiometricEmbedding(extracted.embedding)) {
+          setResolvedReferenceEmbedding(extracted.embedding);
+          setReferenceError(false);
+        } else {
+          setReferenceError(true);
+        }
+      } catch {
+        if (!cancelled) setReferenceError(true);
+      } finally {
+        if (!cancelled) setIsResolvingReference(false);
+      }
+    };
+
+    hydrateReference();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, currentUser.id, faceRegistryVersion]);
+
+  // Daftar kandidat wajah 128-D akun lain untuk deteksi wajah milik orang lain
+  const otherFaceCandidates = useMemo<OtherFaceCandidate[]>(() => {
+    return getAllFaceRegistry()
+      .filter((f) => f.isActive && f.userId !== currentUser.id && isBiometricEmbedding(f.faceEmbedding))
+      .map((f) => ({
+        userId: f.userId,
+        userName: f.userName,
+        embedding: f.faceEmbedding,
+      }));
+  }, [currentUser.id, faceRegistryVersion]);
+
+  // Deteksi wajah REAL-TIME 128-D langsung pada kamera presensi (420ms interval)
   useEffect(() => {
     if (activeTab !== 'presensi' || !isCameraActive) return;
 
@@ -479,15 +575,22 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
       if (cancelled || isScanning || !videoRef.current) return;
       isScanning = true;
       try {
-        const registeredFace = getFaceRegistryByUserId(currentUser.id);
         const settings = getAppSettings();
         const res = await detectFaceLiveFromVideo(videoRef.current, {
           mirrorHorizontal: cameraFacing === 'user',
-          referenceEmbedding: registeredFace?.isActive ? registeredFace.faceEmbedding : undefined,
+          referenceEmbedding: resolvedReferenceEmbedding || undefined,
+          otherCandidates: otherFaceCandidates,
           minMatchThreshold: settings.minFaceMatchThreshold || 0.75,
+          requireRegistration: true,
+          isRegistered: isRegisteredActive,
+          isResolvingReference,
+          referenceError,
         });
         if (!cancelled && res) {
           setLiveDetection(res);
+          if (res.status === 'match' && res.isMatch) {
+            setFaceMismatchAlert(null);
+          }
         }
       } finally {
         isScanning = false;
@@ -495,12 +598,22 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
     };
 
     scanFrame();
-    const timer = setInterval(scanFrame, 350);
+    const timer = setInterval(scanFrame, 420);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeTab, isCameraActive, cameraFacing, currentUser.id]);
+  }, [
+    activeTab,
+    isCameraActive,
+    cameraFacing,
+    currentUser.id,
+    resolvedReferenceEmbedding,
+    isRegisteredActive,
+    isResolvingReference,
+    referenceError,
+    otherFaceCandidates,
+  ]);
 
   // Otomatis atur tombol Masuk vs Pulang saat karyawan memilih sesi
   const handleSelectSession = (sched: Schedule) => {
@@ -645,6 +758,21 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
     setResultMessage(null);
 
     try {
+      // Pastikan model biometrik 128-D sudah siap
+      const modelsOk = await ensureFaceModelsLoaded();
+      if (!modelsOk) {
+        setFaceMismatchAlert({
+          title: 'Pendeteksi Wajah Gagal Dimuat',
+          detail: 'Muat ulang halaman atau klik Coba Ulang untuk mengaktifkan verifikasi wajah.',
+        });
+        setResultMessage({
+          type: 'error',
+          title: 'Mesin Deteksi Wajah Belum Siap',
+          description: 'Model pengenalan wajah belum berhasil dimuat. Silakan coba lagi.',
+        });
+        return;
+      }
+
       // 2. Capture Frame Kamera dengan orientasi mirror konsisten dengan perekaman wajah
       const canvas = captureVideoFrameToCanvas(videoRef.current, cameraFacing === 'user');
       if (!canvas) {
@@ -656,13 +784,22 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
         return;
       }
 
-      const liveFaceAnalysis = analyzeFaceFromCanvas(canvas);
+      const liveFaceAnalysis = await analyzeFaceFromCanvas(canvas);
       setCapturedSnapshot(liveFaceAnalysis.photoDataUrl);
 
-      if (!liveFaceAnalysis.hasFace) {
+      if (!liveFaceAnalysis.hasFace || !isBiometricEmbedding(liveFaceAnalysis.embedding)) {
+        const title = liveFaceAnalysis.multipleFaces
+          ? 'Terdeteksi Lebih dari 1 Wajah'
+          : 'Wajah Tidak Terdeteksi Jelas';
+        setFaceMismatchAlert({
+          title,
+          detail:
+            liveFaceAnalysis.feedbackMessage ||
+            'Pastikan hanya 1 wajah pemilik akun terlihat jelas di dalam bingkai.',
+        });
         setResultMessage({
           type: 'error',
-          title: 'Wajah Tidak Terdeteksi Jelas',
+          title,
           description:
             liveFaceAnalysis.feedbackMessage ||
             'Pastikan wajah terlihat jelas di dalam bingkai oval dan pencahayaan cukup.',
@@ -670,9 +807,13 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
         return;
       }
 
-      // 3. Ambil Database Wajah Terdaftar Pegawai
+      // 3. Ambil Database Wajah Terdaftar Pegawai & Descriptor 128-D
       const registeredFace = getFaceRegistryByUserId(currentUser.id);
       if (!registeredFace || !registeredFace.isActive) {
+        setFaceMismatchAlert({
+          title: 'Wajah Belum Terdaftar',
+          detail: 'Data wajah Anda belum aktif di database. Hubungi Admin atau Kepala Sekolah.',
+        });
         setResultMessage({
           type: 'error',
           title: 'Wajah Belum Terdaftar / Nonaktif',
@@ -682,23 +823,74 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
         return;
       }
 
-      // 4. Hitung Kemiripan Biometrik Wajah
+      let activeRefEmbedding: number[] | null = isBiometricEmbedding(resolvedReferenceEmbedding)
+        ? resolvedReferenceEmbedding
+        : isBiometricEmbedding(registeredFace.faceEmbedding)
+        ? registeredFace.faceEmbedding
+        : null;
+
+      if (!activeRefEmbedding) {
+        let photoUrl = registeredFace.registeredPhotoRef || '';
+        if (!photoUrl && registeredFace.registeredPhotoFileId) {
+          photoUrl = (await fetchFacePhotoUrl(registeredFace.registeredPhotoFileId)) || '';
+        }
+        if (photoUrl) {
+          const cacheKey = `${registeredFace.userId}:${registeredFace.updatedAt || registeredFace.registeredPhotoFileId || ''}`;
+          const extracted = await computeDescriptorFromImageUrl(photoUrl, cacheKey);
+          if (extracted && isBiometricEmbedding(extracted.embedding)) {
+            activeRefEmbedding = extracted.embedding;
+            setResolvedReferenceEmbedding(extracted.embedding);
+            setReferenceError(false);
+          }
+        }
+      }
+
+      if (!activeRefEmbedding) {
+        setFaceMismatchAlert({
+          title: 'Perlu Registrasi Ulang Wajah',
+          detail: 'Data wajah lama di database tidak dapat dicocokkan. Minta Admin/KS memperbarui foto wajah Anda.',
+        });
+        setResultMessage({
+          type: 'error',
+          title: 'Data Biometrik Perlu Diperbarui',
+          description:
+            'Referensi wajah Anda masih format lama dan tidak dapat diverifikasi akurat. Minta Admin atau Kepala Sekolah merekam ulang wajah Anda.',
+        });
+        return;
+      }
+
+      // 4. Hitung Kemiripan Biometrik Wajah 128-D (Ketat)
       const similarityScore = calculateFaceSimilarity(
         liveFaceAnalysis.embedding,
-        registeredFace.faceEmbedding
+        activeRefEmbedding
       );
 
       const minMatch = settings.minFaceMatchThreshold || 0.75;
       if (similarityScore < minMatch) {
+        const otherMatch = findBestOtherMatch(
+          liveFaceAnalysis.embedding,
+          otherFaceCandidates,
+          minMatch
+        );
+        const pct = Math.round(similarityScore * 100);
+        const minPct = Math.round(minMatch * 100);
+        const alertTitle = otherMatch
+          ? `Wajah Tidak Sesuai Akun (${pct}%)`
+          : `Wajah Tidak Sesuai Database (${pct}%)`;
+        const alertDetail = otherMatch
+          ? `Wajah terdeteksi milik akun lain. Gunakan wajah pemilik akun (min. ${minPct}%).`
+          : `Kecocokan hanya ${pct}% (minimal ${minPct}%). Presensi ditolak karena wajah tidak sesuai.`;
+
+        setFaceMismatchAlert({ title: alertTitle, detail: alertDetail });
         setResultMessage({
           type: 'error',
-          title: 'Verifikasi Wajah Gagal',
-          description: `Tingkat kecocokan wajah hanya ${Math.round(
-            similarityScore * 100
-          )}% (Dibutuhkan minimal ${Math.round(minMatch * 100)}%). Wajah tidak sesuai dengan pemilik akun.`,
+          title: 'Verifikasi Wajah Tidak Sesuai',
+          description: alertDetail,
         });
         return;
       }
+
+      setFaceMismatchAlert(null);
 
       // 5. Tentukan Status Tepat Waktu atau Terlambat
       const currentHoursMinutes = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -757,7 +949,7 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
   // Presensi Otomatis Cepat jika pengguna mengaktifkan mode Auto-Presensi & seluruh syarat sesi/GPS/wajah sudah hijau
   useEffect(() => {
     if (!autoSubmitOnMatch || activeTab !== 'presensi' || isProcessing || !isCameraActive) return;
-    if (!liveDetection?.faceDetected || !liveDetection?.isMatch) return;
+    if (liveDetection?.status !== 'match' || !liveDetection?.isMatch || liveDetection?.multipleFaces) return;
     if (!userSchedule || (!hasUserExplicitlySelectedSession && userAllowedSchedules.length > 1)) return;
     const schedStatus = getScheduleStatus();
     if (!schedStatus.allowed) return;
@@ -810,7 +1002,7 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
           <div>
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-xs font-semibold mb-3">
               <Camera className="w-3.5 h-3.5" />
-              <span>Presensi Fleksibel Sesi 1, 2, 3</span>
+              <span>Presensi Berdasarkan Sesi</span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
               Presensi Kehadiran Civitas Sekolah
@@ -821,7 +1013,7 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
           </div>
 
           {/* Tab Switcher: Presensi Aktif vs Riwayat */}
-          <div className="flex items-center gap-2 bg-white/10 p-1.5 rounded-2xl border border-white/20 self-start md:self-auto">
+          <div className="flex flex-wrap items-center gap-1.5 bg-white/10 p-1.5 rounded-2xl border border-white/20 self-start md:self-auto">
             <button
               type="button"
               onClick={() => setActiveTab('presensi')}
@@ -940,7 +1132,7 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
                     <span>Belum ada sesi presensi yang diatur untuk akun Anda. Hubungi Admin atau Kepala Sekolah.</span>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                     {userAllowedSchedules.map((sch) => {
                       const todayIso = getLocalDateString(currentNow);
                       const recMasuk = userRecords.find(
@@ -1088,149 +1280,254 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
                 );
               })()}
 
-              {/* Viewport Kamera Video + Deteksi Wajah Langsung */}
-              <div className="relative aspect-4/3 bg-slate-950 rounded-2xl overflow-hidden border-2 border-slate-200 flex items-center justify-center shadow-inner">
-                <video
-                  ref={videoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className={`w-full h-full object-cover ${cameraFacing === 'user' ? 'scale-x-[-1]' : ''}`}
-                />
+              {/* Viewport Kamera Video + Deteksi Wajah Langsung + Notifikasi Frame Wajah Tidak Sesuai */}
+              {(() => {
+                const isFrameMismatch =
+                  Boolean(faceMismatchAlert) ||
+                  liveDetection?.status === 'mismatch' ||
+                  liveDetection?.status === 'multiple_faces' ||
+                  liveDetection?.status === 'not_registered' ||
+                  liveDetection?.status === 'legacy_unreadable' ||
+                  liveDetection?.status === 'model_error';
+                const isFrameMatch =
+                  !faceMismatchAlert && liveDetection?.status === 'match' && Boolean(liveDetection.isMatch);
 
-                {/* Bounding Box Otomatis (jika didukung FaceDetector browser) */}
-                {isCameraActive && liveDetection?.box && (
-                  <div
-                    className={`absolute border-2 rounded-xl pointer-events-none transition-all duration-150 ${
-                      liveDetection.isMatch
-                        ? 'border-emerald-400 shadow-[0_0_16px_rgba(16,185,129,0.55)]'
-                        : 'border-amber-400 shadow-[0_0_12px_rgba(245,158,11,0.45)]'
-                    }`}
-                    style={{
-                      left: `${liveDetection.box.x * 100}%`,
-                      top: `${liveDetection.box.y * 100}%`,
-                      width: `${liveDetection.box.width * 100}%`,
-                      height: `${liveDetection.box.height * 100}%`,
-                    }}
-                  />
-                )}
-
-                {/* Target Face Guide Oval + Live Status */}
-                <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
-                  <div
-                    className={`w-48 h-60 border-2 border-dashed rounded-full flex items-end justify-center pb-3 transition-colors ${
-                      liveDetection?.isMatch
-                        ? 'border-emerald-400 shadow-[0_0_24px_rgba(16,185,129,0.35)]'
-                        : liveDetection?.faceDetected
-                        ? 'border-amber-400 shadow-[0_0_20px_rgba(245,158,11,0.25)]'
-                        : 'border-emerald-400/60 animate-pulse'
-                    }`}
-                  >
-                    <span
-                      className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
-                        liveDetection?.isMatch
-                          ? 'bg-emerald-600/95 text-white'
-                          : liveDetection?.faceDetected
-                          ? 'bg-amber-600/90 text-white'
-                          : 'bg-slate-900/80 text-emerald-300'
+                return (
+                  <>
+                    <div
+                      className={`relative aspect-4/3 bg-slate-950 rounded-2xl overflow-hidden border-3 flex items-center justify-center shadow-inner transition-all duration-200 ${
+                        isFrameMismatch
+                          ? 'border-rose-500 ring-4 ring-rose-500/35'
+                          : isFrameMatch
+                          ? 'border-emerald-500 ring-4 ring-emerald-500/25'
+                          : 'border-slate-200'
                       }`}
                     >
-                      {liveDetection?.statusText || 'Mendeteksi Wajah...'}
-                    </span>
-                  </div>
-                </div>
+                      <video
+                        ref={videoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className={`w-full h-full object-cover ${cameraFacing === 'user' ? 'scale-x-[-1]' : ''}`}
+                      />
 
-                {/* Badge Mode Kamera & Status Deteksi Wajah */}
-                {isCameraActive && (
-                  <div className="absolute top-3 left-3 right-3 flex items-center justify-between pointer-events-none">
-                    <span className="px-2 py-1 bg-slate-900/75 backdrop-blur-xs text-white rounded-lg text-[10px] font-semibold">
-                      {cameraFacing === 'user' ? 'Kamera Depan' : 'Kamera Belakang'}
-                    </span>
-                    {liveDetection && (
-                      <span
-                        className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold backdrop-blur-xs ${
-                          liveDetection.isMatch
-                            ? 'bg-emerald-600/90 text-white'
-                            : liveDetection.faceDetected
-                            ? 'bg-amber-500/90 text-slate-950'
-                            : 'bg-slate-900/75 text-slate-200'
+                      {/* Bounding Box Otomatis 128-D */}
+                      {isCameraActive && liveDetection?.box && (
+                        <div
+                          className={`absolute border-2 rounded-xl pointer-events-none transition-all duration-150 ${
+                            isFrameMismatch
+                              ? 'border-rose-500 shadow-[0_0_18px_rgba(244,63,94,0.8)]'
+                              : isFrameMatch
+                              ? 'border-emerald-400 shadow-[0_0_18px_rgba(16,185,129,0.65)]'
+                              : 'border-amber-400 shadow-[0_0_12px_rgba(245,158,11,0.45)]'
+                          }`}
+                          style={{
+                            left: `${liveDetection.box.x * 100}%`,
+                            top: `${liveDetection.box.y * 100}%`,
+                            width: `${liveDetection.box.width * 100}%`,
+                            height: `${liveDetection.box.height * 100}%`,
+                          }}
+                        />
+                      )}
+
+                      {/* Target Face Guide Oval + Live Status */}
+                      <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                        <div
+                          className={`w-48 h-60 border-2 border-dashed rounded-full flex items-end justify-center pb-3 transition-colors ${
+                            isFrameMismatch
+                              ? 'border-rose-500 shadow-[0_0_28px_rgba(244,63,94,0.45)]'
+                              : isFrameMatch
+                              ? 'border-emerald-400 shadow-[0_0_24px_rgba(16,185,129,0.35)]'
+                              : liveDetection?.faceDetected
+                              ? 'border-amber-400 shadow-[0_0_20px_rgba(245,158,11,0.25)]'
+                              : 'border-emerald-400/60 animate-pulse'
+                          }`}
+                        >
+                          <span
+                            className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full text-center max-w-[175px] leading-tight ${
+                              isFrameMismatch
+                                ? 'bg-rose-600 text-white shadow-md'
+                                : isFrameMatch
+                                ? 'bg-emerald-600/95 text-white'
+                                : liveDetection?.faceDetected
+                                ? 'bg-amber-600/90 text-white'
+                                : 'bg-slate-900/80 text-emerald-300'
+                            }`}
+                          >
+                            {faceMismatchAlert?.title || liveDetection?.statusText || 'Mendeteksi Wajah...'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Badge Mode Kamera & Status Deteksi Wajah */}
+                      {isCameraActive && (
+                        <div className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2 pointer-events-none z-10">
+                          <span className="px-2 py-1 bg-slate-900/75 backdrop-blur-xs text-white rounded-lg text-[10px] font-semibold">
+                            {cameraFacing === 'user' ? 'Kamera Depan' : 'Kamera Belakang'}
+                          </span>
+                          {(liveDetection || faceMismatchAlert) && (
+                            <span
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold backdrop-blur-xs ${
+                                isFrameMismatch
+                                  ? 'bg-rose-600 text-white shadow-md'
+                                  : isFrameMatch
+                                  ? 'bg-emerald-600/95 text-white'
+                                  : liveDetection?.faceDetected
+                                  ? 'bg-amber-500/95 text-slate-950'
+                                  : 'bg-slate-900/75 text-slate-200'
+                              }`}
+                            >
+                              {isFrameMismatch
+                                ? faceMismatchAlert
+                                  ? 'Wajah Tidak Sesuai ✕'
+                                  : liveDetection?.status === 'multiple_faces'
+                                  ? '>1 Wajah ✕'
+                                  : liveDetection?.status === 'not_registered'
+                                  ? 'Belum Terdaftar ✕'
+                                  : liveDetection?.status === 'legacy_unreadable'
+                                  ? 'Perlu Rekam Ulang'
+                                  : liveDetection?.status === 'model_error'
+                                  ? 'Error Model'
+                                  : `Tidak Sesuai ${Math.round((liveDetection?.similarityScore || 0) * 100)}% ✕`
+                                : isFrameMatch
+                                ? `Cocok ${Math.round((liveDetection?.similarityScore || 0) * 100)}% ✓`
+                                : liveDetection?.status === 'loading_model'
+                                ? 'Memuat AI Wajah...'
+                                : liveDetection?.status === 'legacy_photo_loading'
+                                ? 'Memuat Referensi...'
+                                : 'Pindai Wajah...'}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Notifikasi Frame Tegas Saat Wajah Tidak Sesuai Database */}
+                      {isCameraActive && isFrameMismatch && (
+                        <div className="absolute bottom-3 left-3 right-3 z-20 px-3.5 py-2.5 rounded-xl bg-rose-600/95 backdrop-blur-xs text-white border border-rose-300/70 shadow-xl flex items-start justify-between gap-2.5">
+                          <div className="flex items-start gap-2 min-w-0">
+                            <XCircle className="w-4 h-4 shrink-0 mt-0.5 text-white" />
+                            <div className="min-w-0">
+                              <p className="text-[11px] font-extrabold leading-tight">
+                                {faceMismatchAlert?.title || liveDetection?.statusText || 'Wajah Tidak Sesuai'}
+                              </p>
+                              <p className="text-[10px] text-rose-100 leading-snug mt-0.5">
+                                {faceMismatchAlert?.detail ||
+                                  liveDetection?.hintText ||
+                                  'Wajah di depan kamera tidak sesuai dengan database.'}
+                              </p>
+                            </div>
+                          </div>
+                          {liveDetection?.status === 'model_error' ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                ensureFaceModelsLoaded(true).then(() => setFaceRegistryVersion((v) => v + 1));
+                              }}
+                              className="px-2 py-1 rounded-lg bg-white text-rose-700 text-[10px] font-extrabold shrink-0 cursor-pointer"
+                            >
+                              Coba Ulang
+                            </button>
+                          ) : faceMismatchAlert ? (
+                            <button
+                              type="button"
+                              onClick={() => setFaceMismatchAlert(null)}
+                              className="p-0.5 rounded-md hover:bg-rose-500 text-rose-100 shrink-0 cursor-pointer"
+                              title="Tutup peringatan"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          ) : null}
+                        </div>
+                      )}
+
+                      {!isCameraActive && (
+                        <div className="absolute inset-0 bg-slate-950/90 flex flex-col items-center justify-center text-slate-200 p-5 text-center z-10 gap-2.5">
+                          {cameraError ? (
+                            <>
+                              <AlertCircle className="w-9 h-9 text-rose-400" />
+                              <p className="text-xs leading-relaxed text-slate-200 max-w-xs">{cameraError}</p>
+                              <button
+                                type="button"
+                                onClick={retryCamera}
+                                className="mt-1 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                <span>Coba Kamera Ulang</span>
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <Camera className="w-10 h-10 text-emerald-400 animate-pulse" />
+                              <span className="text-xs font-semibold">
+                                {isCameraStarting ? 'Menghubungkan Kamera...' : 'Menyiapkan Kamera...'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={retryCamera}
+                                className="mt-1 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold cursor-pointer"
+                              >
+                                Buka Kamera Ulang
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Strip Status Deteksi Wajah Live + Toggle Auto-Presensi Cepat */}
+                    {isCameraActive && (
+                      <div
+                        className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-2xl border text-xs transition-colors ${
+                          isFrameMismatch
+                            ? 'bg-rose-50 border-rose-200'
+                            : isFrameMatch
+                            ? 'bg-emerald-50 border-emerald-200'
+                            : 'bg-slate-50 border-slate-200'
                         }`}
                       >
-                        {liveDetection.isMatch
-                          ? `Cocok ${Math.round((liveDetection.similarityScore || 0) * 100)}% ✓`
-                          : liveDetection.faceDetected
-                          ? `Terdeteksi (${liveDetection.qualityScore}%)`
-                          : 'Pindai Wajah...'}
-                      </span>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                              isFrameMismatch
+                                ? 'bg-rose-500 animate-pulse'
+                                : isFrameMatch
+                                ? 'bg-emerald-500 animate-pulse'
+                                : liveDetection?.faceDetected
+                                ? 'bg-amber-500 animate-pulse'
+                                : 'bg-slate-400'
+                            }`}
+                          />
+                          <span
+                            className={`text-[11px] font-semibold ${
+                              isFrameMismatch
+                                ? 'text-rose-900'
+                                : isFrameMatch
+                                ? 'text-emerald-900'
+                                : 'text-slate-700'
+                            }`}
+                          >
+                            {!isRegisteredActive
+                              ? 'Data wajah Anda belum terdaftar. Hubungi Admin/Kepala Sekolah untuk perekaman wajah.'
+                              : faceMismatchAlert?.detail ||
+                                liveDetection?.hintText ||
+                                'Kamera aktif mendeteksi wajah secara langsung...'}
+                          </span>
+                        </div>
+
+                        <label className="flex items-center gap-2 shrink-0 cursor-pointer select-none bg-white px-2.5 py-1.5 rounded-xl border border-slate-200">
+                          <input
+                            type="checkbox"
+                            checked={autoSubmitOnMatch}
+                            onChange={(e) => setAutoSubmitOnMatch(e.target.checked)}
+                            className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
+                          />
+                          <span className="text-[11px] font-bold text-slate-700">Auto-Presensi Saat Cocok</span>
+                        </label>
+                      </div>
                     )}
-                  </div>
-                )}
-
-                {!isCameraActive && (
-                  <div className="absolute inset-0 bg-slate-950/90 flex flex-col items-center justify-center text-slate-200 p-5 text-center z-10 gap-2.5">
-                    {cameraError ? (
-                      <>
-                        <AlertCircle className="w-9 h-9 text-rose-400" />
-                        <p className="text-xs leading-relaxed text-slate-200 max-w-xs">{cameraError}</p>
-                        <button
-                          type="button"
-                          onClick={retryCamera}
-                          className="mt-1 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5"
-                        >
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          <span>Coba Kamera Ulang</span>
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <Camera className="w-10 h-10 text-emerald-400 animate-pulse" />
-                        <span className="text-xs font-semibold">
-                          {isCameraStarting ? 'Menghubungkan Kamera...' : 'Menyiapkan Kamera...'}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={retryCamera}
-                          className="mt-1 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold cursor-pointer"
-                        >
-                          Buka Kamera Ulang
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* Strip Status Deteksi Wajah Live + Toggle Auto-Presensi Cepat */}
-              {isCameraActive && (
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-2xl bg-slate-50 border border-slate-200 text-xs">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                        liveDetection?.isMatch
-                          ? 'bg-emerald-500 animate-pulse'
-                          : liveDetection?.faceDetected
-                          ? 'bg-amber-500 animate-pulse'
-                          : 'bg-slate-400'
-                      }`}
-                    />
-                    <span className="text-[11px] font-semibold text-slate-700">
-                      {!getFaceRegistryByUserId(currentUser.id)?.isActive
-                        ? 'Data wajah Anda belum terdaftar. Hubungi Admin/Kepala Sekolah untuk perekaman wajah.'
-                        : liveDetection?.hintText || 'Kamera aktif mendeteksi wajah secara langsung...'}
-                    </span>
-                  </div>
-
-                  <label className="flex items-center gap-2 shrink-0 cursor-pointer select-none bg-white px-2.5 py-1.5 rounded-xl border border-slate-200">
-                    <input
-                      type="checkbox"
-                      checked={autoSubmitOnMatch}
-                      onChange={(e) => setAutoSubmitOnMatch(e.target.checked)}
-                      className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
-                    />
-                    <span className="text-[11px] font-bold text-slate-700">Auto-Presensi Saat Cocok</span>
-                  </label>
-                </div>
-              )}
+                  </>
+                );
+              })()}
 
               {/* Primary Action Button */}
               {(() => {
@@ -1416,6 +1713,19 @@ export const AttendanceSelfService: React.FC<AttendanceSelfServiceProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* VIEW 1B: REKAM WAJAH MANDIRI (DENGAN IZIN ADMIN -> DRIVE RAPI) */}
+      {/* ============================================================== */}
+      {activeTab === 'rekam_wajah' && (
+        <SelfFaceEnrollment
+          currentUser={currentUser}
+          onEnrolled={() => {
+            setFaceRegistryVersion((v) => v + 1);
+            loadData();
+          }}
+        />
       )}
 
       {/* ============================================================== */}
